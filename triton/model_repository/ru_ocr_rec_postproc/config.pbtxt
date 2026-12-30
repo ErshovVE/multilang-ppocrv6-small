@@ -1,0 +1,31 @@
+name: "ru_ocr_rec_postproc"
+backend: "python"
+# max_batch_size 0: the standalone client sends the full [N, T, 166] tensor as one
+# request. With a non-zero max_batch_size, Triton 24.01's python backend delivered
+# the input as a broadcast of its first element (all values identical), so the CTC
+# decode saw only blanks. Production deployments batch this model through an
+# ensemble instead; for direct calls this config is the working contract.
+max_batch_size : 0
+input [
+    {
+        name: "rec_postprocessing_input"
+        data_type: TYPE_FP32
+        dims: [-1, -1, -1]
+    }
+] 
+output [
+    {
+        name: "rec_postprocessing_text"
+        data_type: TYPE_STRING
+        dims: [-1]
+    }
+]
+output [
+    {
+        name: "rec_postprocessing_conf"
+        data_type: TYPE_FP32
+        dims: [-1]
+    }
+]
+
+instance_group [{ kind: KIND_CPU }]

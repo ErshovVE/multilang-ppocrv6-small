@@ -1,0 +1,196 @@
+# RU+EN document text recognition on PP-OCRv6 small.
+# Differences from configs/rec/PP-OCRv6/PP-OCRv6_small_rec.yml (see ru_ocr/EXPERIMENT.md):
+#   * own dictionary (ru_dict.txt: 164 chars + space), max_text_length 250;
+#   * Backbone.train_seq_len: -1 -> CTC length grows with width at train time (long lines fit);
+#   * MultiScaleSampler: max_w 2400, 80% of batches sorted by w/h, padded to the longest image;
+#   * RecConAug with a gap + space between glued words, TIA with capped vertical shift;
+#   * Eval through MultiScaleSampler (each batch at its own aspect ratio, like inference)
+#     and metrics per label-length bucket.
+Global:
+  model_name: PP-OCRv6_small_rec
+  debug: false
+  use_gpu: true
+  epoch_num: 5  # ~4.0M lines x 5 (~87k steps and ~11 h per epoch on 2x T4)
+  log_smooth_window: 20
+  print_batch_step: 100
+  save_model_dir: ./output/ru_PP-OCRv6_small_rec
+  save_epoch_step: 1
+  eval_batch_step: [0, 5000]
+  cal_metric_during_train: true
+  pretrained_model: ./pretrain/PP-OCRv6_small_rec_pretrained.pdparams
+  checkpoints:
+  save_inference_dir:
+  use_visualdl: false
+  infer_img: doc/imgs_words/ch/word_1.jpg
+  character_dict_path: ru_ocr/dict/ru_dict.txt
+  max_text_length: &max_text_length 250
+  infer_mode: false
+  use_space_char: true
+  distributed: true
+  save_res_path: ./output/rec/predicts_ru_PP-OCRv6_small.txt
+  d2s_train_image_shape: [3, 48, 320]
+
+
+Optimizer:
+  name: Adam
+  beta1: 0.9
+  beta2: 0.999
+  lr:
+    name: Cosine
+    learning_rate: 0.0005
+    warmup_epoch: 1
+  regularizer:
+    name: L2
+    factor: 3.0e-05
+
+
+Architecture:
+  model_type: rec
+  algorithm: SVTR_LCNet
+  Transform:
+  Backbone:
+    name: PPLCNetV4
+    model_size: small
+    train_seq_len: -1
+  Head:
+    name: MultiHead
+    head_list:
+      - CTCHead:
+          Neck:
+            name: lightsvtr
+            dims: 120
+            depth: 2
+            mlp_ratio: 2.0
+            local_kernel: 7
+          Head:
+            fc_decay: 0.00001
+      - NRTRHead:
+          nrtr_dim: 384
+          max_text_length: *max_text_length
+
+Loss:
+  name: MultiLoss
+  loss_config_list:
+    - CTCLoss:
+    - NRTRLoss:
+
+PostProcess:
+  name: CTCLabelDecode
+
+Metric:
+  name: RecMetric
+  main_indicator: acc
+  ignore_space: false
+  length_buckets: [15, 40, 60]
+
+Train:
+  dataset:
+    name: MultiScaleDataSet
+    ds_width: true
+    # data_dir of links: synth -> doc-generator/out/synth_2m, stroyinf -> ocr_markup/data;
+    # labels made by ru_ocr/tools/merge_labels.py --prefix (see ru_ocr/README.md)
+    data_dir: ./data/ru_root/
+    ext_op_transform_idx: 1
+    label_file_list:
+    # synth_2m + synth part5 (page degradation) + stroyinf v2 (Soviet) + stroyinf modern (>= 1992) train parts, one file;
+    # _clean: stroyinf labels cleaned with the model predictions and PaddleOCR-VL (ru_ocr/tools/clean_labels_vlm.py)
+    - ./data/ru_labels/all_train_clean_w_h.txt
+    transforms:
+    - DecodeImage:
+        img_mode: BGR
+        channel_first: false
+    - RecAug:
+        reverse_prob: 0.0
+        tia_max_vertical_ratio: 0.25
+    - RecConAug:
+        prob: 0.7
+        ext_data_num: 5  # candidates per sample; 10 cost 2x the data time, same glue share (~6 %)
+        image_shape: [48, 2560, 3]
+        max_text_length: *max_text_length
+        add_space: true
+        space_width_range: [16, 80]
+        max_ratio_jitter: true
+        fit_batch_width: true  # never wider than the batch (no squeezing)
+        ctc_stride: 8          # label must fit into batch_width / 8 CTC steps
+        skip_unfit: true       # try the next candidate instead of stopping
+        log_every: 20000       # concatenation stats per dataloader worker
+        ext_aug:
+          reverse_prob: 0.0
+          tia_prob: 0.2  # glued parts come from other lines anyway; TIA is the costly augmentation
+          tia_max_vertical_ratio: 0.25
+    - RecAug:
+        tia_prob: 0.0
+        crop_prob: 0.1
+        reverse_prob: 0.01
+        noise_prob: 0.1
+        jitter_prob: 0.1
+        blur_prob: 0.1
+        hsv_aug_prob: 0.1
+        rotate_prob: 0.2          # up to 3 deg for words, 0.6 deg at w/h 30, smooth in between
+        downscale_prob: 0.15      # low-DPI scan, shrunk text stays >= 14 px high
+        jpeg_prob: 0.15           # JPEG quality 25..70
+        stroke_prob: 0.1          # bolder strokes; thinner in 30% of cases, only where safe
+        stroke_thin_share: 0.3
+        edge_lines_prob: 0.1      # table rules on 1-2 sides, as a detector box on a table cell
+    - MultiLabelEncode:
+        gtc_encode: NRTRLabelEncode
+    - KeepKeys:
+        keep_keys:
+        - image
+        - label_ctc
+        - label_gtc
+        - length
+        - valid_ratio
+  sampler:
+    name: MultiScaleSampler
+    scales: [[320, 32], [320, 48], [320, 64]]
+    # first_bs is the batch of the lowest scale (h 32); it shrinks with height only, not with
+    # width: every batch is padded to its longest line (up to max_w). Measured on a T4 15 GB at
+    # max_w 1600: fp32 fits 32 (48 is on the edge), fp16 fits 48. At max_w 2400 lines are up to
+    # 1.5x wider: 32 keeps a margin in fp32 and AMP; raise to 48 with AMP if memory allows.
+    first_bs: &bs 32
+    fix_bs: false
+    divided_factor: [8, 16]
+    is_training: true
+    max_w: 2400  # 300 CTC steps at h 32: lines up to 250 chars fit without squeezing past 2400 px
+    sorted_batch_ratio: 0.8
+    pad_to_longest: true
+  loader:
+    shuffle: true
+    batch_size_per_card: *bs
+    drop_last: true
+    num_workers: 8
+
+Eval:
+  dataset:
+    name: MultiScaleDataSet
+    ds_width: true
+    data_dir: ./data/ru_root/
+    label_file_list:
+    - ./data/ru_labels/all_val_clean_w_h.txt
+    transforms:
+    - DecodeImage:
+        img_mode: BGR
+        channel_first: false
+    - MultiLabelEncode:
+        gtc_encode: NRTRLabelEncode
+    - KeepKeys:
+        keep_keys:
+        - image
+        - label_ctc
+        - label_gtc
+        - length
+        - valid_ratio
+  sampler:
+    name: MultiScaleSampler
+    scales: [[320, 48]]  # height 48 only: inference pooling needs feature height 3
+    first_bs: 32
+    fix_bs: true
+    is_training: false
+    max_w: 2400
+    pad_to_longest: true
+  loader:
+    shuffle: false
+    drop_last: false
+    batch_size_per_card: 32
+    num_workers: 4

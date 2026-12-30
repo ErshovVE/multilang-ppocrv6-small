@@ -1,0 +1,24 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+.venv*/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+data/
+output/
+pretrain/
+results/
+*.log
+*.tarpack
+
+# exported ONNX weights are copied in locally, not committed (see docs/TRITON.md)
+triton/model_repository/ru_ocr_rec/1/
+triton/model_repository/ka_ocr_rec/1/
+triton/model_repository/sr_ocr_rec/1/
+
+# local-only planning / upstream PR tracker
+docs/TODO.md
+docs/ru/TODO.md

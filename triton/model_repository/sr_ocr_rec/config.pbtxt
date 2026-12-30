@@ -1,0 +1,46 @@
+name: "sr_ocr_rec"
+backend: "onnxruntime"
+max_batch_size : 64
+input [
+  {
+    name: "x"
+    data_type: TYPE_FP32
+    dims: [3, 48, -1]
+  }
+]
+output [
+  {
+    name: "fetch_name_0"
+    data_type: TYPE_FP32
+    dims: [-1, 172]
+  }
+]
+
+instance_group [
+    {
+      count: 1
+      kind: KIND_CPU
+    }
+]
+
+dynamic_batching { }
+
+model_warmup {
+  name: "sr_ocr_rec"
+  batch_size: 2
+  inputs: {
+      key: "x"
+      value: {
+          data_type: TYPE_FP32
+          dims: [3, 48, 320]
+          zero_data: true
+      }
+  }
+}
+
+optimization {
+  execution_accelerators {
+    cpu_execution_accelerator : [ {
+    name : "openvino"
+  }]
+}}

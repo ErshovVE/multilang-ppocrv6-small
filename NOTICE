@@ -1,0 +1,13 @@
+ru-ppocrv6-small
+
+This repository contains material derived from PaddleOCR
+(https://github.com/PaddlePaddle/PaddleOCR), licensed under the Apache License 2.0,
+Copyright (c) 2016 PaddlePaddle Authors:
+
+- the PP-OCRv6 small model architecture and the base pretrained weights that the
+  fine-tuning started from;
+- patches/paddleocr-v3.7.0.patch, which modifies the PaddleOCR 3.7.0 core;
+- the Apache 2.0 LICENSE text of PaddleOCR (LICENSE).
+
+Use of the weights and of this repository's material is governed by the repository
+LICENSE (Apache 2.0).

@@ -1,0 +1,4090 @@
+diff --git a/docs/version3.x/module_usage/text_recognition.en.md b/docs/version3.x/module_usage/text_recognition.en.md
+index 3f0f4bd..66d9e36 100644
+--- a/docs/version3.x/module_usage/text_recognition.en.md
++++ b/docs/version3.x/module_usage/text_recognition.en.md
+@@ -939,6 +939,87 @@ python3 -m paddle.distributed.launch --gpus '0,1,2,3'  tools/train.py -c configs
+         -o Global.pretrained_model=./PP-OCRv5_server_rec_pretrained.pdparams
+ ```
+ 
++#### 4.2.1 Training on Long Text Lines (Optional)
++
++By default the `PPLCNetV3`/`PPLCNetV4`/`PPHGNetV2`/`PPHGNet_small` recognition backbones pool the features to a fixed 40 CTC
++steps at training time, while inference uses `W / 8` steps. Labels that need more than 40 steps (lines of
++roughly 35+ characters) get a zero CTC loss and are silently ignored. If your data contains long lines
++(whole document lines rather than words), the following optional keys help. All of them are off by
++default; without them training behaves exactly as before.
++
++```yaml
++Architecture:
++  Backbone:
++    name: PPLCNetV4
++    model_size: small
++    train_seq_len: -1          # CTC length W / 8 at training time, the same as inference
++
++Metric:
++  name: RecMetric
++  main_indicator: acc
++  length_buckets: [15, 40, 60] # adds acc_len_0_15, acc_len_16_40, ... to the logs
++
++Train:
++  dataset:
++    name: MultiScaleDataSet
++    ds_width: true             # label files with 4 columns: path, text, width, height
++    transforms:
++    - DecodeImage: {img_mode: BGR, channel_first: false}
++    - RecAug:
++        tia_max_vertical_ratio: 0.25  # cap the vertical TIA shift on wide images
++    - RecConAug:
++        prob: 0.5
++        ext_data_num: 10
++        image_shape: [48, 2560, 3]
++        max_text_length: *max_text_length
++        add_space: true        # gap + space between concatenated words
++        fit_batch_width: true  # never wider than the batch (otherwise the result is squeezed)
++        ctc_stride: 8          # the label must fit into batch_width / 8 CTC steps
++        skip_unfit: true
++    # ... label encoding and KeepKeys as usual
++  sampler:
++    name: MultiScaleSampler
++    scales: [[320, 32], [320, 48], [320, 64]]
++    first_bs: 64
++    fix_bs: false
++    divided_factor: [8, 16]
++    is_training: true
++    max_w: 1600                # upper bound of the batch width
++    sorted_batch_ratio: 0.5    # half of the batches: images of similar w/h; the rest shuffled
++    pad_to_longest: true       # batch width follows the widest image, long lines are not squeezed
++
++Eval:                          # validate like inference: every batch at its own aspect ratio
++  dataset:
++    name: MultiScaleDataSet
++    ds_width: true
++    transforms:
++    - DecodeImage: {img_mode: BGR, channel_first: false}
++    - MultiLabelEncode: {gtc_encode: NRTRLabelEncode}
++    - KeepKeys: {keep_keys: [image, label_ctc, label_gtc, length, valid_ratio]}
++  sampler:
++    name: MultiScaleSampler
++    scales: [[320, 48]]        # height 48 only (inference pooling needs it)
++    first_bs: 32
++    fix_bs: true
++    is_training: false
++    max_w: 2400
++    pad_to_longest: true
++```
++
++Notes:
++
++- Wide batches need much more memory; lower `first_bs` when `max_w` is large.
++- `train_seq_len` only changes training; the exported model is the same. When `Eval` uses a sampler,
++  `tools/export_model.py` adds `RecResizeImg` to `inference.yml` for the inference pipeline.
++- On Windows the last evaluation batch is skipped; with the sampler it holds the widest images.
++- Document-scan augmentations in `RecAug` (all off by default): `rotate_prob` — small rotation whose
++  limit falls smoothly with the line length (`rotate_ratios: [3, 30]`, `rotate_degs: [3.0, 0.6]`: up to 3° for
++  words, 0.6° at w/h 30), the canvas grows in height so nothing is cut; `downscale_prob` — low-DPI scan;
++  `jpeg_prob` — JPEG artifacts; `stroke_prob` — bolder or thinner strokes (`stroke_thin_share`), changes that
++  would break or glue characters are undone; `edge_lines_prob` — table rules next to the text on one or two sides
++  (`edge_lines_gap` as a share of the height, `edge_lines_thickness`), drawn on a grown canvas so the letters stay
++  untouched, like a detector box on a table cell.
++
+ ### 4.3 Model Evaluation
+ 
+ You can evaluate the trained weights, such as `output/xxx/xxx.pdparams`, using the following command:
+diff --git a/docs/version3.x/module_usage/text_recognition.md b/docs/version3.x/module_usage/text_recognition.md
+index 0a03e74..a968b87 100644
+--- a/docs/version3.x/module_usage/text_recognition.md
++++ b/docs/version3.x/module_usage/text_recognition.md
+@@ -962,6 +962,83 @@ python3 -m paddle.distributed.launch --gpus '0,1,2,3'  tools/train.py -c configs
+ ```
+ 
+ 
++#### 4.2.1 长文本行训练（可选）
++
++默认情况下，`PPLCNetV3`/`PPLCNetV4`/`PPHGNetV2`/`PPHGNet_small` 识别骨干网络在训练时将特征池化为固定的 40 个 CTC 步长，而推理时为
++`W / 8` 个步长。需要超过 40 个步长的标签（约 35 个字符以上的文本行）的 CTC 损失为零，会被静默忽略。如果数据中包含长文本行
++（整行文档文本而不是单词），可以使用以下可选配置。所有配置默认关闭，不设置时训练行为与之前完全一致。
++
++```yaml
++Architecture:
++  Backbone:
++    name: PPLCNetV4
++    model_size: small
++    train_seq_len: -1          # 训练时 CTC 长度为 W / 8，与推理一致
++
++Metric:
++  name: RecMetric
++  main_indicator: acc
++  length_buckets: [15, 40, 60] # 日志中增加 acc_len_0_15、acc_len_16_40 等指标
++
++Train:
++  dataset:
++    name: MultiScaleDataSet
++    ds_width: true             # 标注文件为 4 列：路径、文本、宽、高
++    transforms:
++    - DecodeImage: {img_mode: BGR, channel_first: false}
++    - RecAug:
++        tia_max_vertical_ratio: 0.25  # 限制宽图上 TIA 的垂直偏移
++    - RecConAug:
++        prob: 0.5
++        ext_data_num: 10
++        image_shape: [48, 2560, 3]
++        max_text_length: *max_text_length
++        add_space: true        # 拼接的单词之间加入间隔和空格
++        fit_batch_width: true  # 拼接结果不超过 batch 宽度（否则会被压缩）
++        ctc_stride: 8          # 标签必须能放入 batch_width / 8 个 CTC 步长
++        skip_unfit: true
++    # ... 标签编码和 KeepKeys 与通常相同
++  sampler:
++    name: MultiScaleSampler
++    scales: [[320, 32], [320, 48], [320, 64]]
++    first_bs: 64
++    fix_bs: false
++    divided_factor: [8, 16]
++    is_training: true
++    max_w: 1600                # batch 宽度上限
++    sorted_batch_ratio: 0.5    # 一半 batch 由宽高比相近的图像组成，其余随机打乱
++    pad_to_longest: true       # batch 宽度取最宽的图像，长文本行不被压缩
++
++Eval:                          # 与推理一致的验证：每个 batch 使用自身的宽高比
++  dataset:
++    name: MultiScaleDataSet
++    ds_width: true
++    transforms:
++    - DecodeImage: {img_mode: BGR, channel_first: false}
++    - MultiLabelEncode: {gtc_encode: NRTRLabelEncode}
++    - KeepKeys: {keep_keys: [image, label_ctc, label_gtc, length, valid_ratio]}
++  sampler:
++    name: MultiScaleSampler
++    scales: [[320, 48]]        # 仅高度 48（推理池化需要）
++    first_bs: 32
++    fix_bs: true
++    is_training: false
++    max_w: 2400
++    pad_to_longest: true
++```
++
++说明：
++
++- 宽 batch 占用显存显著增加，`max_w` 较大时请减小 `first_bs`。
++- `train_seq_len` 只影响训练，导出的模型不变。当 `Eval` 使用 sampler 时，`tools/export_model.py` 会在
++  `inference.yml` 中为推理流程添加 `RecResizeImg`。
++- 在 Windows 上最后一个评估 batch 会被跳过；使用 sampler 时它包含最宽的图像。
++- `RecAug` 中的文档扫描增强（默认全部关闭）：`rotate_prob` —— 小角度旋转，上限随文本行长度平滑减小
++  （`rotate_ratios: [3, 30]`、`rotate_degs: [3.0, 0.6]`：单词最多 3°，w/h 为 30 时 0.6°），画布高度相应增加，不会裁切文字；
++  `downscale_prob` —— 低分辨率扫描；`jpeg_prob` —— JPEG 压缩伪影；`stroke_prob` —— 笔画加粗或变细（`stroke_thin_share`），
++  会导致字符断裂或粘连的变化会被撤销；`edge_lines_prob` —— 在文字一侧或两侧添加表格线（`edge_lines_gap` 为相对高度的间距，
++  `edge_lines_thickness`），画在扩展的画布上，不覆盖文字，模拟检测框落在表格单元格上的情况。
++
+ ### 4.3 模型评估
+ 
+ 您可以评估已经训练好的权重，如，`output/xxx/xxx.pdparams`，使用如下命令进行评估：
+diff --git a/ppocr/data/__init__.py b/ppocr/data/__init__.py
+index f288989..e5164db 100644
+--- a/ppocr/data/__init__.py
++++ b/ppocr/data/__init__.py
+@@ -115,19 +115,19 @@ def build_dataloader(config, mode, device, logger, seed=None):
+     else:
+         use_shared_memory = True
+ 
+-    if mode == "Train":
++    if "sampler" in config[mode]:
++        # custom batch sampler, e.g. MultiScaleSampler (Train or Eval)
++        config_sampler = config[mode]["sampler"]
++        sampler_name = config_sampler.pop("name")
++        batch_sampler = eval(sampler_name)(dataset, **config_sampler)
++    elif mode == "Train":
+         # Distribute data to multiple cards
+-        if "sampler" in config[mode]:
+-            config_sampler = config[mode]["sampler"]
+-            sampler_name = config_sampler.pop("name")
+-            batch_sampler = eval(sampler_name)(dataset, **config_sampler)
+-        else:
+-            batch_sampler = DistributedBatchSampler(
+-                dataset=dataset,
+-                batch_size=batch_size,
+-                shuffle=shuffle,
+-                drop_last=drop_last,
+-            )
++        batch_sampler = DistributedBatchSampler(
++            dataset=dataset,
++            batch_size=batch_size,
++            shuffle=shuffle,
++            drop_last=drop_last,
++        )
+     else:
+         # Distribute data to single card
+         batch_sampler = BatchSampler(
+diff --git a/ppocr/data/imaug/rec_img_aug.py b/ppocr/data/imaug/rec_img_aug.py
+index ad9b7d9..d6f8c68 100644
+--- a/ppocr/data/imaug/rec_img_aug.py
++++ b/ppocr/data/imaug/rec_img_aug.py
+@@ -32,6 +32,206 @@ from paddle import get_device
+ from paddle.vision.transforms import Compose
+ 
+ 
++def max_rotation_deg(wh_ratio, ratios=(3.0, 30.0), degs=(3.0, 0.6)):
++    """Largest rotation angle (degrees) for a text image with this w/h ratio.
++
++    Up to ratios[0] the limit is degs[0]; beyond it the limit falls smoothly,
++    linearly in log-log scale through (ratios[0], degs[0]) and
++    (ratios[1], degs[1]) and on past ratios[1]. A long line therefore only
++    tilts a little: its far end moves by a similar share of the text height
++    whatever the line length.
++    """
++    (r0, r1), (d0, d1) = ratios, degs
++    if wh_ratio <= r0:
++        return float(d0)
++    power = math.log(d0 / d1) / math.log(r1 / r0)
++    return float(d0 * (r0 / wh_ratio) ** power)
++
++
++def _border_fill(img):
++    """Background colour: median of the first and last rows."""
++    border = np.concatenate(
++        [img[0].reshape(-1, *img.shape[2:]), img[-1].reshape(-1, *img.shape[2:])]
++    )
++    return np.median(border, axis=0)
++
++
++def rotate_text(img, angle):
++    """Rotate around the centre; the canvas grows in height so nothing is cut.
++
++    Text crops are often tight (no margin above and below the letters), so the
++    tilted line needs h * cos + w * sin rows. The width is kept, new pixels get
++    the background colour (median of the border; replicating edge rows would
++    smear letters that touch the border).
++    """
++    h, w = img.shape[:2]
++    rad = math.radians(abs(angle))
++    new_h = int(math.ceil(h * math.cos(rad) + w * math.sin(rad)))
++    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
++    m[1, 2] += (new_h - h) / 2.0
++    fill = tuple(float(v) for v in np.atleast_1d(_border_fill(img)))
++    return cv2.warpAffine(
++        img, m, (w, new_h), borderMode=cv2.BORDER_CONSTANT, borderValue=fill
++    )
++
++
++def downscale_upscale(img, scale):
++    """Shrink by `scale` and resize back: a scan at a lower resolution."""
++    h, w = img.shape[:2]
++    small = cv2.resize(
++        img,
++        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
++        interpolation=cv2.INTER_AREA,
++    )
++    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
++
++
++def jpeg_compress(img, quality):
++    """Encode/decode as JPEG with the given quality (block artifacts)."""
++    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
++    if not ok:
++        return img
++    out = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
++    return out.reshape(img.shape) if out is not None else img
++
++
++def _gray(img):
++    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
++
++
++def _ink_threshold(img):
++    """Otsu threshold of the text and whether the background is light."""
++    gray = _gray(img)
++    light_bg = bool(np.median(gray) >= gray.mean())
++    thresh, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
++    return thresh, light_bg
++
++
++def _ink_mask(img, thresh, light_bg):
++    gray = _gray(img)
++    return gray < thresh if light_bg else gray > thresh
++
++
++def _n_components(mask):
++    return cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)[0] - 1
++
++
++def change_stroke(img, thicken, alpha, min_ink_keep=0.6, max_merge=0.25):
++    """Make strokes bolder or thinner by up to ~1 px, softly.
++
++    The image is blended (weight alpha) with its 2x2 min/max-filtered version,
++    so edges change by a fraction of a pixel. Thinning is undone when it
++    breaks strokes (more connected components at the original threshold) or
++    keeps less than min_ink_keep of the text pixels: thin fonts and small
++    text stay as they are. Thickening is undone when it glues characters
++    together: more than max_merge of the components merge.
++    """
++    thresh, light_bg = _ink_threshold(img)
++    ink = _ink_mask(img, thresh, light_bg)
++    if not ink.any() or ink.all():
++        return img
++    kernel = np.ones((2, 2), np.uint8)
++    # dark text on light background: erode (min) = bolder, dilate (max) = thinner
++    grow_dark = thicken == light_bg
++    morph = cv2.erode(img, kernel) if grow_dark else cv2.dilate(img, kernel)
++    out = cv2.addWeighted(img, 1.0 - alpha, morph, alpha, 0).astype(img.dtype)
++    if not thicken:
++        new_ink = _ink_mask(out, thresh, light_bg)
++        if (new_ink & ink).sum() < min_ink_keep * ink.sum():
++            return img
++        if _n_components(new_ink) > _n_components(ink):
++            return img
++    else:
++        n_before = _n_components(ink)
++        new_ink = _ink_mask(out, thresh, light_bg)
++        if _n_components(new_ink) < (1.0 - max_merge) * n_before:
++            return img
++    return out
++
++
++def _pad_side(img, side, n, fill):
++    """Grow the canvas by n px on one side, filled with `fill`."""
++    h, w = img.shape[:2]
++    vertical = side in ("left", "right")
++    shape = (h, w + n) if vertical else (h + n, w)
++    out = np.empty(shape + img.shape[2:], dtype=img.dtype)
++    out[...] = fill
++    y0 = n if side == "top" else 0
++    x0 = n if side == "left" else 0
++    out[y0 : y0 + h, x0 : x0 + w] = img
++    return out
++
++
++_AA_GUARD = 1  # px of background between the line and the text
++
++
++def add_edge_lines(
++    img, sides, gap_ratio=(0.0, 0.15), thickness=(1, 3), darkness=(0.55, 1.0)
++):
++    """Table rules next to the text, as a detector box on a table cell catches.
++
++    For every side in `sides` ("top", "bottom", "left", "right") the canvas
++    grows by a random gap (share of the height), the line thickness and a
++    0-2 px outer margin, all in the background colour, and the line is drawn
++    there: it never covers letters, so the label stays valid. In 30 % of cases
++    the line is shorter than the side (a cell corner inside the crop); it can
++    be tilted by up to 1 px, its colour lies between background and ink
++    (`darkness`).
++    """
++    fill = _border_fill(img).astype(np.float64)
++    _, light_bg = _ink_threshold(img)
++    ink = np.zeros_like(fill) if light_bg else np.full_like(fill, 255.0)
++    out = img
++    for side in sides:
++        t = random.randint(*thickness)
++        gap = int(round(random.uniform(*gap_ratio) * img.shape[0]))
++        margin = random.randint(0, 2)
++        grow = gap + t + margin + _AA_GUARD
++        inner = out
++        out = _pad_side(inner, side, grow, fill.astype(img.dtype))
++        h, w = out.shape[:2]
++        vertical = side in ("left", "right")
++        across = w if vertical else h  # line centre, counted across the line
++        pos = margin + t / 2.0 if side in ("top", "left") else across - margin - t / 2.0
++        length = h if vertical else w
++        start, end = 0.0, length - 1.0
++        if random.random() < 0.3:
++            cut = random.uniform(0.05, 0.4) * length
++            if random.random() < 0.5:
++                start = cut
++            else:
++                end -= cut
++        tilt = random.uniform(-0.5, 0.5)
++        level = random.uniform(*darkness)
++        color = [float(c) for c in np.atleast_1d(fill + (ink - fill) * level)]
++        ends = [(pos - tilt, start), (pos + tilt, end)]  # (across, along)
++        scale = 16  # cv2.line takes fixed-point coordinates with shift=4
++        pts = [
++            (int(round(a * scale)), int(round(b * scale)))
++            if vertical
++            else (int(round(b * scale)), int(round(a * scale)))
++            for a, b in ends
++        ]
++        cv2.line(out, pts[0], pts[1], color if out.ndim == 3 else color[0], t, cv2.LINE_AA, 4)
++        # antialiasing of a tilted line may touch the text: put the original back
++        y0, x0 = (grow if side == "top" else 0), (grow if side == "left" else 0)
++        out[y0 : y0 + inner.shape[0], x0 : x0 + inner.shape[1]] = inner
++    return out
++
++
++def pick_edge_sides(vertical_share=0.4, two_share=0.4):
++    """One or two sides: horizontal rules (top/bottom) are the common case."""
++    sides = []
++    for _ in range(2 if random.random() < two_share else 1):
++        if random.random() < vertical_share:
++            side = random.choice(("left", "right"))
++        else:
++            side = random.choice(("top", "bottom"))
++        if side not in sides:
++            sides.append(side)
++    return sides
++
++
+ class RecAug(object):
+     def __init__(
+         self,
+@@ -42,9 +242,82 @@ class RecAug(object):
+         jitter_prob=0.4,
+         blur_prob=0.4,
+         hsv_aug_prob=0.4,
++        tia_max_vertical_ratio=None,
++        rotate_prob=0.0,
++        rotate_ratios=(3.0, 30.0),
++        rotate_degs=(3.0, 0.6),
++        downscale_prob=0.0,
++        downscale_range=(0.5, 0.9),
++        downscale_min_height=14,
++        jpeg_prob=0.0,
++        jpeg_quality=(25, 70),
++        stroke_prob=0.0,
++        stroke_thin_share=0.3,
++        stroke_alpha=(0.3, 0.6),
++        stroke_min_height=20,
++        stroke_min_ink_keep=0.6,
++        stroke_max_merge=0.25,
++        edge_lines_prob=0.0,
++        edge_lines_gap=(0.0, 0.15),
++        edge_lines_thickness=(1, 3),
++        edge_lines_vertical_share=0.4,
++        edge_lines_two_share=0.4,
+         **kwargs,
+     ):
++        # tia_max_vertical_ratio: cap of the vertical TIA distortion as a share
++        # of the image height (e.g. 0.25); None keeps the width-based shift.
++        # rotate_*: small rotation, the limit depends on w/h (max_rotation_deg).
++        # downscale_*: lower scan resolution, the shrunk image keeps at least
++        #   downscale_min_height px; jpeg_*: compression artifacts;
++        # stroke_*: bolder / (carefully) thinner strokes, see change_stroke.
++        # edge_lines_*: table rules next to the text (1-2 sides), see add_edge_lines;
++        #   gap is a share of the height, vertical_share -- left/right instead of
++        #   top/bottom, two_share -- two sides at once.
++        assert (
++            len(rotate_ratios) == 2 and 0 < rotate_ratios[0] < rotate_ratios[1]
++        ), "rotate_ratios must be increasing (r0, r1) > 0, got {}".format(rotate_ratios)
++        assert (
++            len(rotate_degs) == 2 and rotate_degs[0] >= rotate_degs[1] > 0
++        ), "rotate_degs must be (d0, d1) with d0 >= d1 > 0, got {}".format(rotate_degs)
+         self.tia_prob = tia_prob
++        self.tia_max_vertical_ratio = tia_max_vertical_ratio
++        self.rotate_prob = rotate_prob
++        self.rotate_ratios = tuple(rotate_ratios)
++        self.rotate_degs = tuple(rotate_degs)
++        assert (
++            0 < downscale_range[0] <= downscale_range[1] <= 1
++        ), "downscale_range must be 0 < lo <= hi <= 1, got {}".format(downscale_range)
++        assert (
++            1 <= jpeg_quality[0] <= jpeg_quality[1] <= 100
++        ), "jpeg_quality must be 1 <= lo <= hi <= 100, got {}".format(jpeg_quality)
++        assert (
++            0 <= stroke_alpha[0] <= stroke_alpha[1] <= 1
++        ), "stroke_alpha must be 0 <= lo <= hi <= 1, got {}".format(stroke_alpha)
++        assert 0 <= stroke_thin_share <= 1, "stroke_thin_share must be in [0, 1]"
++        self.downscale_prob = downscale_prob
++        self.downscale_range = tuple(downscale_range)
++        self.downscale_min_height = downscale_min_height
++        self.jpeg_prob = jpeg_prob
++        self.jpeg_quality = tuple(int(q) for q in jpeg_quality)
++        self.stroke_prob = stroke_prob
++        self.stroke_thin_share = stroke_thin_share
++        self.stroke_alpha = tuple(stroke_alpha)
++        self.stroke_min_height = stroke_min_height
++        self.stroke_min_ink_keep = stroke_min_ink_keep
++        self.stroke_max_merge = stroke_max_merge
++        assert (
++            0 <= edge_lines_gap[0] <= edge_lines_gap[1]
++        ), "edge_lines_gap must be 0 <= lo <= hi, got {}".format(edge_lines_gap)
++        assert (
++            1 <= edge_lines_thickness[0] <= edge_lines_thickness[1]
++        ), "edge_lines_thickness must be 1 <= lo <= hi, got {}".format(
++            edge_lines_thickness
++        )
++        self.edge_lines_prob = edge_lines_prob
++        self.edge_lines_gap = tuple(edge_lines_gap)
++        self.edge_lines_thickness = tuple(int(t) for t in edge_lines_thickness)
++        self.edge_lines_vertical_share = edge_lines_vertical_share
++        self.edge_lines_two_share = edge_lines_two_share
+         self.bda = BaseDataAugmentation(
+             crop_prob, reverse_prob, noise_prob, jitter_prob, blur_prob, hsv_aug_prob
+         )
+@@ -56,10 +329,45 @@ class RecAug(object):
+         # tia
+         if random.random() <= self.tia_prob:
+             if h >= 20 and w >= 20:
+-                img = tia_distort(img, random.randint(3, 6))
++                max_vertical_shift = (
++                    None
++                    if self.tia_max_vertical_ratio is None
++                    else int(h * self.tia_max_vertical_ratio)
++                )
++                img = tia_distort(img, random.randint(3, 6), max_vertical_shift)
+                 img = tia_stretch(img, random.randint(3, 6))
+                 img = tia_perspective(img)
+ 
++        # the options below draw no random numbers when disabled (legacy RNG stream)
++        if self.stroke_prob > 0 and random.random() < self.stroke_prob:
++            thicken = random.random() >= self.stroke_thin_share
++            if thicken or h >= self.stroke_min_height:
++                img = change_stroke(
++                    img,
++                    thicken,
++                    random.uniform(*self.stroke_alpha),
++                    self.stroke_min_ink_keep,
++                    self.stroke_max_merge,
++                )
++        if self.rotate_prob > 0 and random.random() < self.rotate_prob:
++            limit = max_rotation_deg(w / h, self.rotate_ratios, self.rotate_degs)
++            img = rotate_text(img, random.uniform(-limit, limit))
++        if self.edge_lines_prob > 0 and random.random() < self.edge_lines_prob:
++            sides = pick_edge_sides(
++                self.edge_lines_vertical_share, self.edge_lines_two_share
++            )
++            img = add_edge_lines(
++                img, sides, self.edge_lines_gap, self.edge_lines_thickness
++            )
++        if self.downscale_prob > 0 and random.random() < self.downscale_prob:
++            lo = max(self.downscale_range[0], self.downscale_min_height / h)
++            if lo < self.downscale_range[1]:
++                img = downscale_upscale(
++                    img, random.uniform(lo, self.downscale_range[1])
++                )
++        if self.jpeg_prob > 0 and random.random() < self.jpeg_prob:
++            img = jpeg_compress(img, random.randint(*self.jpeg_quality))
++
+         # bda
+         data["image"] = img
+         data = self.bda(data)
+@@ -146,12 +454,47 @@ class ABINetRecAug(object):
+ 
+ 
+ class RecConAug(object):
++    """Concatenate the sample with extra samples into one longer text line.
++
++    add_space: put a background-coloured gap between the images and a space
++        between the labels (otherwise words are glued: "foo" + "bar" = "foobar").
++    space_width_range: (min, max) gap width in px at height image_shape[0].
++    max_ratio_jitter: draw the w/h limit of the result uniformly from
++        [1, image_shape[1] / image_shape[0]] on every call, so concatenated
++        lines have varied lengths instead of all being close to the limit.
++    ext_aug: RecAug parameters applied to every attached image, or None.
++    fit_batch_width: with MultiScaleDataSet the image is later resized to the
++        batch size (data["batch_shape"]) and squeezed if it is wider; limit the
++        concatenation to the batch w/h ratio so text is not squeezed.
++    ctc_stride: input width per CTC step (8 for PP-OCRv4/v5/v6 rec backbones
++        with train_seq_len: -1). Do not concatenate when the label would need
++        more CTC steps than the batch width gives (its loss would be zero).
++    skip_unfit: try the next extra sample when one does not fit (too long or
++        too wide) instead of stopping; finds short words for narrow batches.
++    log_every: log concatenation statistics every N calls per worker (0: off).
++
++    ext_data items are sample dicts or lazy samples (label, wh_ratio, load());
++    a lazy one is read only after its label fits and its label-file w/h, with
++    the narrowest gap, fits too; the exact width check runs on the image.
++    """
++
++    # the dataset may hand over lazy extra samples (SimpleDataSet.get_ext_data)
++    lazy_ext_data = True
++
+     def __init__(
+         self,
+         prob=0.5,
+         image_shape=(32, 320, 3),
+         max_text_length=25,
+         ext_data_num=1,
++        add_space=False,
++        space_width_range=(16, 80),
++        max_ratio_jitter=False,
++        ext_aug=None,
++        fit_batch_width=False,
++        ctc_stride=None,
++        skip_unfit=False,
++        log_every=0,
+         **kwargs,
+     ):
+         self.ext_data_num = ext_data_num
+@@ -159,8 +502,90 @@ class RecConAug(object):
+         self.max_text_length = max_text_length
+         self.image_shape = image_shape
+         self.max_wh_ratio = self.image_shape[1] / self.image_shape[0]
++        assert (
++            len(space_width_range) == 2
++            and 0 <= space_width_range[0] <= space_width_range[1]
++        ), "space_width_range must be (min, max), 0 <= min <= max, got {}".format(
++            space_width_range
++        )
++        self.add_space = add_space
++        self.space_width_range = tuple(int(v) for v in space_width_range)
++        self.max_ratio_jitter = max_ratio_jitter
++        self.ext_aug = RecAug(**ext_aug) if ext_aug is not None else None
++        assert ctc_stride is None or ctc_stride > 0, "ctc_stride must be > 0"
++        self.fit_batch_width = fit_batch_width
++        self.ctc_stride = ctc_stride
++        self.skip_unfit = skip_unfit
++        self.log_every = int(log_every)
++        self._reset_stats()
++
++    def _reset_stats(self):
++        self.stats = {
++            "calls": 0,
++            "glued": 0,
++            "parts": 0,
++            "reject_length": 0,
++            "reject_width": 0,
++            "reject_ctc": 0,
++        }
++
++    def _log_stats(self):
++        from ppocr.utils.logging import get_logger
++
++        st = self.stats
++        get_logger().info(
++            "RecConAug: {:.1%} of {} samples concatenated, {:.2f} extra parts on "
++            "average; rejected by length {}, width {}, ctc {}".format(
++                st["glued"] / st["calls"],
++                st["calls"],
++                st["parts"] / max(1, st["glued"]),
++                st["reject_length"],
++                st["reject_width"],
++                st["reject_ctc"],
++            )
++        )
++        self._reset_stats()
++
++    @staticmethod
++    def ctc_min_steps(label):
++        """CTC needs one step per char plus a blank between repeated chars."""
++        return len(label) + sum(a == b for a, b in zip(label, label[1:]))
++
++    def _limits(self, data):
++        """(max w/h ratio of the result, max CTC steps or None) for this sample."""
++        max_wh_ratio = self.max_wh_ratio
++        max_steps = None
++        batch_shape = data.get("batch_shape") if self.fit_batch_width else None
++        if batch_shape is not None:
++            batch_h, batch_w = batch_shape
++            max_wh_ratio = min(max_wh_ratio, batch_w / batch_h)
++            if self.ctc_stride:
++                max_steps = batch_w // self.ctc_stride
++        if self.max_ratio_jitter:
++            max_wh_ratio = random.uniform(min(1.0, max_wh_ratio), max_wh_ratio)
++        return max_wh_ratio, max_steps
++
++    @staticmethod
++    def _background(left, right):
++        """Median colour of the edge columns facing the gap (light or dark bg)."""
++        edges = np.concatenate([left[:, -2:], right[:, :2]], axis=1)
++        if edges.size == 0:
++            return 127
++        return np.median(edges.reshape((-1,) + left.shape[2:]), axis=0)
++
++    def _too_wide_by_label(self, data, ext_sample, max_wh_ratio):
++        """The result is too wide even with the narrowest gap (label-file w/h)."""
++        if ext_sample.wh_ratio is None:
++            return False
++        min_gap = self.space_width_range[0] if self.add_space else 0
++        ratio = (
++            data["image"].shape[1] / data["image"].shape[0]
++            + ext_sample.wh_ratio
++            + min_gap / self.image_shape[0]
++        )
++        return ratio > max_wh_ratio
+ 
+-    def merge_ext_data(self, data, ext_data):
++    def merge_ext_data(self, data, ext_data, gap_w=0):
+         ori_w = round(
+             data["image"].shape[1] / data["image"].shape[0] * self.image_shape[0]
+         )
+@@ -171,24 +596,73 @@ class RecConAug(object):
+         )
+         data["image"] = cv2.resize(data["image"], (ori_w, self.image_shape[0]))
+         ext_data["image"] = cv2.resize(ext_data["image"], (ext_w, self.image_shape[0]))
+-        data["image"] = np.concatenate([data["image"], ext_data["image"]], axis=1)
+-        data["label"] += ext_data["label"]
++        parts = [data["image"]]
++        if gap_w > 0:
++            left, right = data["image"], ext_data["image"]
++            gap = np.empty((left.shape[0], gap_w) + left.shape[2:], dtype=left.dtype)
++            gap[...] = self._background(left, right)
++            parts.append(gap)
++        parts.append(ext_data["image"])
++        data["image"] = np.concatenate(parts, axis=1)
++        data["label"] += (" " if self.add_space else "") + ext_data["label"]
+         return data
+ 
+     def __call__(self, data):
++        self.stats["calls"] += 1
++        data = self._concat(data)
++        if self.log_every and self.stats["calls"] >= self.log_every:
++            self._log_stats()
++        return data
++
++    def _concat(self, data):
+         rnd_num = random.random()
+         if rnd_num > self.prob:
+             return data
+-        for idx, ext_data in enumerate(data["ext_data"]):
+-            if len(data["label"]) + len(ext_data["label"]) > self.max_text_length:
++        max_wh_ratio, max_steps = self._limits(data)
++        sep = " " if self.add_space else ""
++        parts = 0
++        for ext_data in data["ext_data"]:
++            lazy = not isinstance(ext_data, dict)
++            new_label = data["label"] + sep + (
++                ext_data.label if lazy else ext_data["label"]
++            )
++            if len(new_label) > self.max_text_length:
++                self.stats["reject_length"] += 1
++                if self.skip_unfit:
++                    continue
++                break
++            if max_steps is not None and self.ctc_min_steps(new_label) > max_steps:
++                self.stats["reject_ctc"] += 1
++                if self.skip_unfit:
++                    continue
+                 break
++            if lazy:
++                if self._too_wide_by_label(data, ext_data, max_wh_ratio):
++                    self.stats["reject_width"] += 1
++                    if self.skip_unfit:
++                        continue
++                    break
++                ext_data = ext_data.load()
++                if ext_data is None:  # unreadable image: try the next one
++                    continue
++            if self.ext_aug is not None:
++                ext_data = self.ext_aug(ext_data)
++            gap_w = random.randint(*self.space_width_range) if self.add_space else 0
+             concat_ratio = (
+                 data["image"].shape[1] / data["image"].shape[0]
+                 + ext_data["image"].shape[1] / ext_data["image"].shape[0]
++                + gap_w / self.image_shape[0]
+             )
+-            if concat_ratio > self.max_wh_ratio:
++            if concat_ratio > max_wh_ratio:
++                self.stats["reject_width"] += 1
++                if self.skip_unfit:
++                    continue
+                 break
+-            data = self.merge_ext_data(data, ext_data)
++            data = self.merge_ext_data(data, ext_data, gap_w)
++            parts += 1
++        if parts:
++            self.stats["glued"] += 1
++            self.stats["parts"] += parts
+         data.pop("ext_data")
+         return data
+ 
+diff --git a/ppocr/data/imaug/text_image_aug/augment.py b/ppocr/data/imaug/text_image_aug/augment.py
+index 1044abd..4602a73 100644
+--- a/ppocr/data/imaug/text_image_aug/augment.py
++++ b/ppocr/data/imaug/text_image_aug/augment.py
+@@ -20,11 +20,22 @@ import numpy as np
+ from .warp_mls import WarpMLS
+ 
+ 
+-def tia_distort(src, segment=4):
++def tia_distort(src, segment=4, max_vertical_shift=None):
++    """Distort control points; max_vertical_shift (px) caps the vertical part.
++
++    The shift threshold grows with the segment width, so on long lines (wide
++    images) the vertical shift is far larger than the text height. Capping it
++    keeps the text inside the image.
++    """
+     img_h, img_w = src.shape[:2]
+ 
+     cut = img_w // segment
+     thresh = cut // 3
++    v_thresh = (
++        thresh
++        if max_vertical_shift is None
++        else max(1, min(thresh, int(max_vertical_shift)))
++    )
+ 
+     src_pts = list()
+     dst_pts = list()
+@@ -34,14 +45,15 @@ def tia_distort(src, segment=4):
+     src_pts.append([img_w, img_h])
+     src_pts.append([0, img_h])
+ 
+-    dst_pts.append([np.random.randint(thresh), np.random.randint(thresh)])
+-    dst_pts.append([img_w - np.random.randint(thresh), np.random.randint(thresh)])
++    dst_pts.append([np.random.randint(thresh), np.random.randint(v_thresh)])
++    dst_pts.append([img_w - np.random.randint(thresh), np.random.randint(v_thresh)])
+     dst_pts.append(
+-        [img_w - np.random.randint(thresh), img_h - np.random.randint(thresh)]
++        [img_w - np.random.randint(thresh), img_h - np.random.randint(v_thresh)]
+     )
+-    dst_pts.append([np.random.randint(thresh), img_h - np.random.randint(thresh)])
++    dst_pts.append([np.random.randint(thresh), img_h - np.random.randint(v_thresh)])
+ 
+     half_thresh = thresh * 0.5
++    half_v_thresh = v_thresh * 0.5
+ 
+     for cut_idx in np.arange(1, segment, 1):
+         src_pts.append([cut * cut_idx, 0])
+@@ -49,13 +61,13 @@ def tia_distort(src, segment=4):
+         dst_pts.append(
+             [
+                 cut * cut_idx + np.random.randint(thresh) - half_thresh,
+-                np.random.randint(thresh) - half_thresh,
++                np.random.randint(v_thresh) - half_v_thresh,
+             ]
+         )
+         dst_pts.append(
+             [
+                 cut * cut_idx + np.random.randint(thresh) - half_thresh,
+-                img_h + np.random.randint(thresh) - half_thresh,
++                img_h + np.random.randint(v_thresh) - half_v_thresh,
+             ]
+         )
+ 
+diff --git a/ppocr/data/imaug/text_image_aug/warp_mls.py b/ppocr/data/imaug/text_image_aug/warp_mls.py
+index 2d349a6..e786e23 100644
+--- a/ppocr/data/imaug/text_image_aug/warp_mls.py
++++ b/ppocr/data/imaug/text_image_aug/warp_mls.py
+@@ -16,10 +16,42 @@ This code is refer from:
+ https://github.com/RubanSeven/Text-Image-Augmentation-python/blob/master/warp_mls.py
+ """
+ 
++import cv2
+ import numpy as np
+ 
+ 
++def _grid_nodes(size, step):
++    """Grid coordinates visited by the original loop: 0, step, 2*step, ... and the last pixel."""
++    nodes, t = [], 0
++    while True:
++        if size <= t < size + step - 1:
++            t = size - 1
++        elif t >= size:
++            break
++        nodes.append(t)
++        t += step
++    return np.array(nodes)
++
++
++def _cells(size, step):
++    """Per pixel: start and end node of its grid cell and the position inside it (as in gen_img)."""
++    t = np.arange(size)
++    start = (t // step) * step
++    end = start + step
++    last = end >= size
++    length = np.where(last, size - start, step)
++    end = np.where(last, size - 1, end)
++    return start, end, (t - start) / length
++
++
+ class WarpMLS:
++    """Moving-least-squares warp of text images (TIA distort / stretch / perspective).
++
++    Vectorised over the grid nodes and the pixels (the original looped over both in
++    Python and took most of the data-loading time); results match the loop version
++    within a level or two (tests/ppocr/test_warp_mls.py).
++    """
++
+     def __init__(self, src, src_pts, dst_pts, dst_w, dst_h, trans_ratio=1.0):
+         self.src = src
+         self.src_pts = src_pts
+@@ -32,156 +64,86 @@ class WarpMLS:
+         self.rdx = np.zeros((self.dst_h, self.dst_w))
+         self.rdy = np.zeros((self.dst_h, self.dst_w))
+ 
+-    @staticmethod
+-    def __bilinear_interp(x, y, v11, v12, v21, v22):
+-        return (v11 * (1 - y) + v12 * y) * (1 - x) + (v21 * (1 - y) + v22 * y) * x
+-
+     def generate(self):
+         self.calc_delta()
+         return self.gen_img()
+ 
+     def calc_delta(self):
+-        w = np.zeros(self.pt_count, dtype=np.float32)
+-
++        """Displacement (rdx, rdy) at the grid nodes by affine-free similarity MLS."""
+         if self.pt_count < 2:
+             return
+-
+-        i = 0
+-        while 1:
+-            if self.dst_w <= i < self.dst_w + self.grid_size - 1:
+-                i = self.dst_w - 1
+-            elif i >= self.dst_w:
+-                break
+-
+-            j = 0
+-            while 1:
+-                if self.dst_h <= j < self.dst_h + self.grid_size - 1:
+-                    j = self.dst_h - 1
+-                elif j >= self.dst_h:
+-                    break
+-
+-                sw = 0
+-                swp = np.zeros(2, dtype=np.float32)
+-                swq = np.zeros(2, dtype=np.float32)
+-                new_pt = np.zeros(2, dtype=np.float32)
+-                cur_pt = np.array([i, j], dtype=np.float32)
+-
+-                k = 0
+-                for k in range(self.pt_count):
+-                    if i == self.dst_pts[k][0] and j == self.dst_pts[k][1]:
+-                        break
+-
+-                    w[k] = 1.0 / (
+-                        (i - self.dst_pts[k][0]) * (i - self.dst_pts[k][0])
+-                        + (j - self.dst_pts[k][1]) * (j - self.dst_pts[k][1])
+-                    )
+-
+-                    sw += w[k]
+-                    swp = swp + w[k] * np.array(self.dst_pts[k])
+-                    swq = swq + w[k] * np.array(self.src_pts[k])
+-
+-                if k == self.pt_count - 1:
+-                    pstar = 1 / sw * swp
+-                    qstar = 1 / sw * swq
+-
+-                    miu_s = 0
+-                    for k in range(self.pt_count):
+-                        if i == self.dst_pts[k][0] and j == self.dst_pts[k][1]:
+-                            continue
+-                        pt_i = self.dst_pts[k] - pstar
+-                        miu_s += w[k] * np.sum(pt_i * pt_i)
+-
+-                    cur_pt -= pstar
+-                    cur_pt_j = np.array([-cur_pt[1], cur_pt[0]])
+-
+-                    for k in range(self.pt_count):
+-                        if i == self.dst_pts[k][0] and j == self.dst_pts[k][1]:
+-                            continue
+-
+-                        pt_i = self.dst_pts[k] - pstar
+-                        pt_j = np.array([-pt_i[1], pt_i[0]])
+-
+-                        tmp_pt = np.zeros(2, dtype=np.float32)
+-                        tmp_pt[0] = (
+-                            np.sum(pt_i * cur_pt) * self.src_pts[k][0]
+-                            - np.sum(pt_j * cur_pt) * self.src_pts[k][1]
+-                        )
+-                        tmp_pt[1] = (
+-                            -np.sum(pt_i * cur_pt_j) * self.src_pts[k][0]
+-                            + np.sum(pt_j * cur_pt_j) * self.src_pts[k][1]
+-                        )
+-                        tmp_pt *= w[k] / miu_s
+-                        new_pt += tmp_pt
+-
+-                    new_pt += qstar
+-                else:
+-                    new_pt = self.src_pts[k]
+-
+-                self.rdx[j, i] = new_pt[0] - i
+-                self.rdy[j, i] = new_pt[1] - j
+-
+-                j += self.grid_size
+-            i += self.grid_size
++        p = np.asarray(self.dst_pts, dtype=np.float64)
++        q = np.asarray(self.src_pts, dtype=np.float64)
++        ys, xs = np.meshgrid(
++            _grid_nodes(self.dst_h, self.grid_size),
++            _grid_nodes(self.dst_w, self.grid_size),
++            indexing="ij",
++        )
++        node = np.stack([xs.ravel(), ys.ravel()], axis=1).astype(np.float64)
++
++        d2 = ((node[:, None, :] - p[None, :, :]) ** 2).sum(axis=2)
++        same = d2 == 0
++        # the original loop stops at the first control point equal to the node: before the
++        # last point the node takes that point's source position; equal to the last point only,
++        # the node is solved from the other points
++        first = np.where(same.any(axis=1), same.argmax(axis=1), self.pt_count)
++        snap = first < self.pt_count - 1
++
++        with np.errstate(divide="ignore", invalid="ignore"):
++            w = np.where(same, 0.0, 1.0 / np.where(same, 1.0, d2))
++            sw = w.sum(axis=1, keepdims=True)
++            pstar = (w @ p) / sw
++            qstar = (w @ q) / sw
++            pt_i = p[None, :, :] - pstar[:, None, :]
++            miu = (w * (pt_i**2).sum(axis=2)).sum(axis=1, keepdims=True)
++            cur = node - pstar
++            cur_j = np.stack([-cur[:, 1], cur[:, 0]], axis=1)
++            pt_j = np.stack([-pt_i[..., 1], pt_i[..., 0]], axis=2)
++            a = (pt_i * cur[:, None, :]).sum(axis=2)
++            b = (pt_j * cur[:, None, :]).sum(axis=2)
++            c = (pt_i * cur_j[:, None, :]).sum(axis=2)
++            e = (pt_j * cur_j[:, None, :]).sum(axis=2)
++            scale = w / miu
++            new_x = (scale * (a * q[None, :, 0] - b * q[None, :, 1])).sum(
++                axis=1
++            ) + qstar[:, 0]
++            new_y = (scale * (-c * q[None, :, 0] + e * q[None, :, 1])).sum(
++                axis=1
++            ) + qstar[:, 1]
++
++        if snap.any():
++            new_x[snap] = q[first[snap], 0]
++            new_y[snap] = q[first[snap], 1]
++        rows, cols = ys.ravel(), xs.ravel()
++        self.rdx[rows, cols] = new_x - cols
++        self.rdy[rows, cols] = new_y - rows
+ 
+     def gen_img(self):
++        """Bilinear interpolation of the node displacements to every pixel, then bilinear
++        sampling of the source (cv2.remap; positions clipped to the image as before)."""
+         src_h, src_w = self.src.shape[:2]
+-        dst = np.zeros_like(self.src, dtype=np.float32)
+-
+-        for i in np.arange(0, self.dst_h, self.grid_size):
+-            for j in np.arange(0, self.dst_w, self.grid_size):
+-                ni = i + self.grid_size
+-                nj = j + self.grid_size
+-                w = h = self.grid_size
+-                if ni >= self.dst_h:
+-                    ni = self.dst_h - 1
+-                    h = ni - i + 1
+-                if nj >= self.dst_w:
+-                    nj = self.dst_w - 1
+-                    w = nj - j + 1
+-
+-                di = np.reshape(np.arange(h), (-1, 1))
+-                dj = np.reshape(np.arange(w), (1, -1))
+-                delta_x = self.__bilinear_interp(
+-                    di / h,
+-                    dj / w,
+-                    self.rdx[i, j],
+-                    self.rdx[i, nj],
+-                    self.rdx[ni, j],
+-                    self.rdx[ni, nj],
+-                )
+-                delta_y = self.__bilinear_interp(
+-                    di / h,
+-                    dj / w,
+-                    self.rdy[i, j],
+-                    self.rdy[i, nj],
+-                    self.rdy[ni, j],
+-                    self.rdy[ni, nj],
+-                )
+-                nx = j + dj + delta_x * self.trans_ratio
+-                ny = i + di + delta_y * self.trans_ratio
+-                nx = np.clip(nx, 0, src_w - 1)
+-                ny = np.clip(ny, 0, src_h - 1)
+-                nxi = np.array(np.floor(nx), dtype=np.int32)
+-                nyi = np.array(np.floor(ny), dtype=np.int32)
+-                nxi1 = np.array(np.ceil(nx), dtype=np.int32)
+-                nyi1 = np.array(np.ceil(ny), dtype=np.int32)
+-
+-                if len(self.src.shape) == 3:
+-                    x = np.tile(np.expand_dims(ny - nyi, axis=-1), (1, 1, 3))
+-                    y = np.tile(np.expand_dims(nx - nxi, axis=-1), (1, 1, 3))
+-                else:
+-                    x = ny - nyi
+-                    y = nx - nxi
+-                dst[i : i + h, j : j + w] = self.__bilinear_interp(
+-                    x,
+-                    y,
+-                    self.src[nyi, nxi],
+-                    self.src[nyi, nxi1],
+-                    self.src[nyi1, nxi],
+-                    self.src[nyi1, nxi1],
+-                )
+-
+-        dst = np.clip(dst, 0, 255)
+-        dst = np.array(dst, dtype=np.uint8)
+-
+-        return dst
++        y0, y1, fy = _cells(self.dst_h, self.grid_size)
++        x0, x1, fx = _cells(self.dst_w, self.grid_size)
++        fy = fy[:, None]
++        nx = (
++            np.arange(self.dst_w)[None, :]
++            + self._interp(self.rdx, y0, y1, fy, x0, x1, fx) * self.trans_ratio
++        )
++        ny = (
++            np.arange(self.dst_h)[:, None]
++            + self._interp(self.rdy, y0, y1, fy, x0, x1, fx) * self.trans_ratio
++        )
++        map_x = np.clip(nx, 0, src_w - 1).astype(np.float32)
++        map_y = np.clip(ny, 0, src_h - 1).astype(np.float32)
++        dst = cv2.remap(
++            self.src, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
++        )
++        return np.array(dst, dtype=np.uint8)
++
++    @classmethod
++    def _interp(cls, field, y0, y1, fy, x0, x1, fx):
++        """field known at the grid nodes -> every pixel: along x on the node rows, then along y."""
++        rows = np.unique(np.concatenate([y0, y1]))
++        along_x = field[rows][:, x0] * (1 - fx) + field[rows][:, x1] * fx
++        index = np.searchsorted(rows, np.arange(rows.max() + 1))
++        return along_x[index[y0]] * (1 - fy) + along_x[index[y1]] * fy
+diff --git a/ppocr/data/multi_scale_sampler.py b/ppocr/data/multi_scale_sampler.py
+index 4ab38fc..f2b201a 100644
+--- a/ppocr/data/multi_scale_sampler.py
++++ b/ppocr/data/multi_scale_sampler.py
+@@ -18,6 +18,8 @@ class MultiScaleSampler(Sampler):
+         ratio_wh=0.8,
+         max_w=480.0,
+         seed=None,
++        sorted_batch_ratio=1.0,
++        pad_to_longest=False,
+     ):
+         """
+         multi scale samper
+@@ -26,19 +28,40 @@ class MultiScaleSampler(Sampler):
+             scales(list): several scales for image resolution
+             first_bs(int): batch size for the first scale in scales
+             divided_factor(list[w, h]): ImageNet models down-sample images by a factor, ensure that width and height dimensions are multiples are multiple of devided_factor.
+-            is_training(boolean): mode
++            is_training(boolean): mode. When False (e.g. in Eval) the data is not
++                split between cards, every card sees the whole dataset.
++            max_w(float): upper bound of the batch width when ds_width is True.
++            sorted_batch_ratio(float): only with ds_width. Share of batches made of
++                images with similar aspect ratio (sorted by w/h); the rest are
++                made of randomly shuffled images. 1.0 keeps the legacy behaviour
++                (all batches sorted). Batches are re-drawn every epoch when < 1.0.
++            pad_to_longest(bool): only with ds_width. Batch width follows the
++                widest image of the batch (capped by max_w) instead of the mean
++                ratio, so long lines are not squeezed. Shuffled batches then get
++                their own width too instead of the fixed scale width. The dataset
++                rounds the ratio, so the widest image may still be squeezed by
++                less than one image height.
+         """
++        assert (
++            0.0 <= sorted_batch_ratio <= 1.0
++        ), "sorted_batch_ratio must be in [0, 1], got {}".format(sorted_batch_ratio)
+         # min. and max. spatial dimensions
+         self.data_source = data_source
+         self.data_idx_order_list = np.array(data_source.data_idx_order_list)
+         self.ds_width = data_source.ds_width
+         self.seed = data_source.seed
+         if self.ds_width:
+-            self.wh_ratio = data_source.wh_ratio
+-            self.wh_ratio_sort = data_source.wh_ratio_sort
++            self._sync_wh()
+         self.n_data_samples = len(self.data_source)
++        assert sorted_batch_ratio == 1.0 or self.ds_width, (
++            "sorted_batch_ratio < 1 requires dataset ds_width: true "
++            "(batches are sorted by width/height ratio)"
++        )
+         self.ratio_wh = ratio_wh
+         self.max_w = max_w
++        self.sorted_batch_ratio = sorted_batch_ratio
++        self.pad_to_longest = pad_to_longest
++        self._mix_epoch = 0
+ 
+         if isinstance(scales[0], list):
+             width_dims = [i[0] for i in scales]
+@@ -51,8 +74,11 @@ class MultiScaleSampler(Sampler):
+         base_batch_size = first_bs
+ 
+         # Get the GPU and node related information
+-        num_replicas = dist.get_world_size()
+-        rank = dist.get_rank()
++        if is_training:
++            num_replicas = dist.get_world_size()
++            rank = dist.get_rank()
++        else:
++            num_replicas, rank = 1, 0
+         # adjust the total samples to avoid batch dropping
+         num_samples_per_replica = int(self.n_data_samples * 1.0 / num_replicas)
+ 
+@@ -86,6 +112,7 @@ class MultiScaleSampler(Sampler):
+         self.img_indices = img_indices
+         self.n_samples_per_replica = num_samples_per_replica
+         self.epoch = 0
++        self.skip_batches = 0  # set by the trainer when resuming inside an epoch
+         self.rank = rank
+         self.num_replicas = num_replicas
+ 
+@@ -110,17 +137,45 @@ class MultiScaleSampler(Sampler):
+         self.batchs_in_one_epoch = self.iter()
+         self.batchs_in_one_epoch_id = [i for i in range(len(self.batchs_in_one_epoch))]
+ 
++    def _sync_wh(self):
++        """Take w/h of the dataset's current epoch (it changes with ratio_list)."""
++        self.wh_ratio = self.data_source.wh_ratio
++        self.wh_ratio_sort = self.data_source.wh_ratio_sort
++        # position of every image in the ratio-sorted order
++        self.sort_pos = np.argsort(self.wh_ratio_sort)
++        self._wh_version = getattr(self.data_source, "wh_version", 0)
++
+     def __iter__(self):
++        wh_changed = self.ds_width and self._wh_version != getattr(
++            self.data_source, "wh_version", 0
++        )
++        if wh_changed:
++            # new per-epoch sample of the dataset (ratio_list < 1): re-plan batches
++            self._sync_wh()
++        if self.sorted_batch_ratio < 1.0 and self.shuffle:
++            # new mix of sorted / shuffled batches every training epoch
++            self._mix_epoch += 1
++            self.batchs_in_one_epoch = self.iter()
++        elif wh_changed:
++            self.batchs_in_one_epoch = self.iter()
+         if self.seed is None:
+             random.seed(self.epoch)
+             self.epoch += 1
+         else:
+             random.seed(self.seed)
+-        random.shuffle(self.batchs_in_one_epoch_id)
+-        for batch_tuple_id in self.batchs_in_one_epoch_id:
++        if self.shuffle:
++            # evaluation (is_training=False) keeps a fixed batch order, so it
++            # sees the same batches every time (Windows skips the last one)
++            random.shuffle(self.batchs_in_one_epoch_id)
++        # resume inside an epoch: drop the batches already trained (indices only,
++        # no image is loaded); applies to this one epoch
++        skip, self.skip_batches = self.skip_batches, 0
++        for batch_tuple_id in self.batchs_in_one_epoch_id[skip:]:
+             yield self.batchs_in_one_epoch[batch_tuple_id]
+ 
+     def iter(self):
++        if self.ds_width and self.sorted_batch_ratio < 1.0 and self.shuffle:
++            return self._iter_mixed()
+         if self.shuffle:
+             if self.seed is not None:
+                 random.seed(self.seed)
+@@ -144,19 +199,16 @@ class MultiScaleSampler(Sampler):
+             end_index = min(start_index + curr_bsz, self.n_samples_per_replica)
+             batch_ids = indices_rank_i[start_index:end_index]
+             n_batch_samples = len(batch_ids)
+-            if n_batch_samples != curr_bsz:
++            if n_batch_samples != curr_bsz and self.shuffle:
++                # training fills the last batch up; evaluation keeps it short so
++                # that no sample is counted twice
+                 batch_ids += indices_rank_i[: (curr_bsz - n_batch_samples)]
+             start_index += curr_bsz
+ 
+             if len(batch_ids) > 0:
+                 if self.ds_width:
+                     wh_ratio_current = self.wh_ratio[self.wh_ratio_sort[batch_ids]]
+-                    ratio_current = wh_ratio_current.mean()
+-                    ratio_current = (
+-                        ratio_current
+-                        if ratio_current * curr_h < self.max_w
+-                        else self.max_w / curr_h
+-                    )
++                    ratio_current = self._batch_ratio(wh_ratio_current, curr_h)
+                 else:
+                     ratio_current = None
+                 batch = [(curr_w, curr_h, b_id, ratio_current) for b_id in batch_ids]
+@@ -164,6 +216,64 @@ class MultiScaleSampler(Sampler):
+                 batchs_in_one_epoch.append(batch)
+         return batchs_in_one_epoch
+ 
++    def _batch_ratio(self, wh_ratios, curr_h):
++        ratio = wh_ratios.max() if self.pad_to_longest else wh_ratios.mean()
++        return ratio if ratio * curr_h < self.max_w else self.max_w / curr_h
++
++    def _iter_mixed(self):
++        """Batches of two kinds: sorted by w/h ratio and randomly shuffled.
++
++        Every image is used once per epoch: a shuffled permutation is split, its
++        head feeds the shuffled batches and the tail, sorted by ratio, feeds the
++        sorted ones. Tuples are (w, h, idx, ratio, is_sorted): sorted batches
++        pass the position in the ratio-sorted order, shuffled ones the index in
++        data_idx_order_list.
++        """
++        seed = (0 if self.seed is None else self.seed) + self._mix_epoch
++        rng = random.Random(seed)
++        # batch_list is shuffled differently on every rank; a canonical order
++        # makes all ranks draw the same split (the batch order is shuffled
++        # later in __iter__ anyway)
++        batch_list = sorted(self.batch_list)
++        use_sorted = [rng.random() < self.sorted_batch_ratio for _ in batch_list]
++        n_shuffled = sum(
++            bsz for (_, _, bsz), flag in zip(batch_list, use_sorted) if not flag
++        )
++        n_shuffled = min(n_shuffled * self.num_replicas, len(self.img_indices))
++        perm = list(self.img_indices)
++        rng.shuffle(perm)
++        streams = {
++            False: perm[:n_shuffled][self.rank :: self.num_replicas],
++            True: sorted(int(self.sort_pos[i]) for i in perm[n_shuffled:])[
++                self.rank :: self.num_replicas
++            ],
++        }
++        starts = {False: 0, True: 0}
++
++        batchs_in_one_epoch = []
++        for (curr_w, curr_h, curr_bsz), is_sorted in zip(batch_list, use_sorted):
++            if not streams[is_sorted]:
++                # tiny dataset: one kind of batch got no images at all
++                is_sorted = not is_sorted
++            stream, start = streams[is_sorted], starts[is_sorted]
++            batch_ids = stream[start : start + curr_bsz]
++            if len(batch_ids) < curr_bsz:
++                # stream exhausted: fill up from its own start, as legacy does
++                batch_ids += stream[: curr_bsz - len(batch_ids)]
++            starts[is_sorted] = start + curr_bsz
++            if is_sorted:
++                file_ids = self.wh_ratio_sort[batch_ids]
++                ratio = self._batch_ratio(self.wh_ratio[file_ids], curr_h)
++            elif self.pad_to_longest:
++                file_ids = self.data_idx_order_list[batch_ids]
++                ratio = self._batch_ratio(self.wh_ratio[file_ids], curr_h)
++            else:
++                ratio = None
++            batchs_in_one_epoch.append(
++                [(curr_w, curr_h, b_id, ratio, is_sorted) for b_id in batch_ids]
++            )
++        return batchs_in_one_epoch
++
+     def set_epoch(self, epoch: int):
+         self.epoch = epoch
+ 
+diff --git a/ppocr/data/simple_dataset.py b/ppocr/data/simple_dataset.py
+index 57e9b43..bcb55c1 100644
+--- a/ppocr/data/simple_dataset.py
++++ b/ppocr/data/simple_dataset.py
+@@ -169,6 +169,38 @@ def _img_path_exists(img_path):
+     return os.path.exists(img_path)
+ 
+ 
++class LazyExtSample(object):
++    """Extra sample (for RecConAug) whose image is read and decoded only on load().
++
++    RecConAug rejects most candidates by label length, CTC steps and the w/h ratio
++    of the label file, so those are never read; with ext_data_num 5 and ~8 % of
++    samples concatenated this saves almost 5 image reads per sample.
++    """
++
++    def __init__(self, label, img_path, wh_ratio, load_ops):
++        self.label = label
++        self.img_path = img_path
++        self.wh_ratio = wh_ratio  # from the label file, None when unknown
++        self._load_ops = load_ops
++
++    def load(self):
++        """The sample dict with the decoded image, or None if it cannot be read."""
++        if not _img_path_exists(self.img_path):
++            return None
++        try:
++            data = {
++                "img_path": self.img_path,
++                "label": self.label,
++                "image": _load_image_bytes(self.img_path),
++            }
++        except Exception:
++            return None
++        data = transform(data, self._load_ops)
++        if data is None or "image" not in data:
++            return None
++        return data
++
++
+ class SimpleDataSet(Dataset):
+     def __init__(self, config, mode, logger, seed=None):
+         super(SimpleDataSet, self).__init__()
+@@ -349,11 +381,17 @@ class SimpleDataSet(Dataset):
+ 
+     def get_ext_data(self):
+         ext_data_num = 0
++        lazy = False
+         for op in self.ops:
+             if hasattr(op, "ext_data_num"):
+                 ext_data_num = getattr(op, "ext_data_num")
++                lazy = getattr(op, "lazy_ext_data", False)
+                 break
+         load_data_ops = self.ops[: self.ext_op_transform_idx]
++        if lazy:
++            return [
++                self._lazy_ext_sample(load_data_ops) for _ in range(ext_data_num)
++            ]
+         ext_data = []
+ 
+         while len(ext_data) < ext_data_num:
+@@ -393,6 +431,30 @@ class SimpleDataSet(Dataset):
+             ext_data.append(data)
+         return ext_data
+ 
++    def _lazy_ext_sample(self, load_data_ops):
++        """A random extra sample that reads its image only on load()."""
++        if self._index_map is not None:
++            self._ensure_index_map()
++            file_idx = self._index_map[np.random.randint(len(self._index_map))]
++            data_line = self._all_lines[file_idx]
++        else:
++            file_idx = self.data_idx_order_list[np.random.randint(self.__len__())]
++            data_line = self.data_lines[file_idx]
++        substr = data_line.decode("utf-8").strip("\n").split(self.delimiter)
++        file_name = self._try_parse_filename_list(substr[0])
++        img_path = (
++            file_name
++            if file_name.startswith("http://") or file_name.startswith("https://")
++            else os.path.join(self.data_dir, file_name)
++        )
++        wh_ratio = None
++        if len(substr) >= 4:  # "path\tlabel\tw\th" label files
++            try:
++                wh_ratio = float(substr[2]) / float(substr[3])
++            except (ValueError, ZeroDivisionError):
++                wh_ratio = None
++        return LazyExtSample(substr[1], img_path, wh_ratio, load_data_ops)
++
+     def __getitem__(self, idx):
+         if self._index_map is not None:
+             self._ensure_index_map()
+@@ -444,25 +506,63 @@ class SimpleDataSet(Dataset):
+ 
+ 
+ class MultiScaleDataSet(SimpleDataSet):
++    """SimpleDataSet whose items are resized to the size chosen by MultiScaleSampler.
++
++    With ratio_list < 1 the dataset indices are virtual: index v of the current
++    epoch is label line _index_map[v] (see SimpleDataSet). wh_ratio,
++    wh_ratio_sort and data_idx_order_list follow that per-epoch sample;
++    wh_version changes whenever they are rebuilt, so the sampler can re-plan.
++    """
++
+     def __init__(self, config, mode, logger, seed=None):
+         super(MultiScaleDataSet, self).__init__(config, mode, logger, seed)
+         self.ds_width = config[mode]["dataset"].get("ds_width", False)
++        self.wh_version = 0
++        self._wh_epoch = None
+         if self.ds_width:
+             self.wh_aware()
+ 
+     def wh_aware(self):
+-        data_line_new = []
++        # w/h of every label line (with ratio_list: every line of every file)
+         wh_ratio = []
+         for line in self.data_lines:
+-            data_line_new.append(line)
+             line = line.decode("utf-8")
+             name, label, w, h = line.strip("\n").split(self.delimiter)
+             wh_ratio.append(float(w) / float(h))
++        self._line_wh_ratio = np.array(wh_ratio)
++        self._sync_wh_to_epoch()
+ 
+-        self.data_lines = data_line_new
+-        self.wh_ratio = np.array(wh_ratio)
++    def _sync_wh_to_epoch(self):
++        """wh_ratio / wh_ratio_sort over the dataset indices of the current epoch."""
++        if self._index_map is None:
++            self.wh_ratio = self._line_wh_ratio
++            self.data_idx_order_list = list(range(len(self.data_lines)))
++        else:
++            self.wh_ratio = self._line_wh_ratio[np.asarray(self._index_map, dtype=int)]
++            self.data_idx_order_list = list(range(len(self._index_map)))
+         self.wh_ratio_sort = np.argsort(self.wh_ratio)
+-        self.data_idx_order_list = list(range(len(self.data_lines)))
++        self._wh_epoch = self._cached_epoch
++        self.wh_version += 1
++
++    def _ensure_index_map(self):
++        # dataloader workers rebuild the epoch sample lazily; keep w/h in step
++        super(MultiScaleDataSet, self)._ensure_index_map()
++        if self.ds_width and self._wh_epoch != self._cached_epoch:
++            self._sync_wh_to_epoch()
++
++    def reset_data_lines(self, seed=None, epoch=None):
++        super(MultiScaleDataSet, self).reset_data_lines(seed=seed, epoch=epoch)
++        if self.ds_width:
++            if self._all_lines is None:
++                self.wh_aware()  # lines were re-read
++            else:
++                self._sync_wh_to_epoch()
++
++    def _line_at(self, idx):
++        """Label line of dataset index idx (virtual index with ratio_list)."""
++        if self._index_map is not None:
++            return self._all_lines[self._index_map[idx]]
++        return self.data_lines[idx]
+ 
+     def resize_norm_img(self, data, imgW, imgH, padding=True):
+         img = data["image"]
+@@ -495,21 +595,29 @@ class MultiScaleDataSet(SimpleDataSet):
+         return data
+ 
+     def __getitem__(self, properties):
+-        # properties is a tuple, contains (width, height, index)
++        # properties is a tuple: (width, height, index[, wh_ratio[, is_sorted]]).
++        # is_sorted tells whether index is a position in the ratio-sorted order;
++        # without it, a given wh_ratio implies a sorted index (legacy tuples).
+         img_height = properties[1]
+         idx = properties[2]
+-        if self.ds_width and properties[3] is not None:
+-            wh_ratio = properties[3]
++        if self._index_map is not None:
++            self._ensure_index_map()
++        wh_ratio = properties[3] if len(properties) > 3 else None
++        is_sorted = properties[4] if len(properties) > 4 else wh_ratio is not None
++        if self.ds_width and wh_ratio is not None:
+             img_width = img_height * (
+                 1 if int(round(wh_ratio)) == 0 else int(round(wh_ratio))
+             )
+-            file_idx = self.wh_ratio_sort[idx]
+         else:
+-            file_idx = self.data_idx_order_list[idx]
+             img_width = properties[0]
+             wh_ratio = None
++        if self.ds_width and is_sorted:
++            file_idx = self.wh_ratio_sort[idx]
++        else:
++            file_idx = self.data_idx_order_list[idx]
++            is_sorted = False
+ 
+-        data_line = self.data_lines[file_idx]
++        data_line = self._line_at(file_idx)
+         try:
+             data_line = data_line.decode("utf-8")
+             substr = data_line.strip("\n").split(self.delimiter)
+@@ -526,6 +634,8 @@ class MultiScaleDataSet(SimpleDataSet):
+                 raise Exception("{} does not exist!".format(img_path))
+             data["image"] = _load_image_bytes(img_path)
+             data["ext_data"] = self.get_ext_data()
++            # size the image will be resized to (RecConAug can fit into it)
++            data["batch_shape"] = (img_height, img_width)
+             outs = transform(data, self.ops[:-1])
+             if outs is not None:
+                 outs = self.resize_norm_img(outs, img_width, img_height)
+@@ -540,5 +650,7 @@ class MultiScaleDataSet(SimpleDataSet):
+         if outs is None:
+             # during evaluation, we should fix the idx to get same results for many times of evaluation.
+             rnd_idx = (idx + 1) % self.__len__()
+-            return self.__getitem__([img_width, img_height, rnd_idx, wh_ratio])
++            return self.__getitem__(
++                [img_width, img_height, rnd_idx, wh_ratio, is_sorted]
++            )
+         return outs
+diff --git a/ppocr/metrics/rec_metric.py b/ppocr/metrics/rec_metric.py
+index eef0a9a..f59e090 100644
+--- a/ppocr/metrics/rec_metric.py
++++ b/ppocr/metrics/rec_metric.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++from bisect import bisect_left
++
+ from rapidfuzz.distance import Levenshtein
+ from difflib import SequenceMatcher
+ 
+@@ -20,13 +22,45 @@ import string
+ from .bleu import compute_bleu_score, compute_edit_distance
+ 
+ 
++def length_bucket_names(length_buckets):
++    """[15, 40, 60] -> ['0_15', '16_40', '41_60', '61_inf']."""
++    bounds = list(length_buckets)
++    assert len(bounds) > 0 and all(
++        a < b for a, b in zip(bounds, bounds[1:])
++    ), "length_buckets must be a non-empty increasing list, got {}".format(bounds)
++    lows = [0] + [b + 1 for b in bounds]
++    highs = [str(b) for b in bounds] + ["inf"]
++    return ["{}_{}".format(lo, hi) for lo, hi in zip(lows, highs)]
++
++
++def length_bucket_index(length, length_buckets):
++    """Index of the bucket for a label of `length` chars (upper bounds inclusive)."""
++    return bisect_left(length_buckets, length)
++
++
+ class RecMetric(object):
++    """Recognition accuracy and normalized edit distance.
++
++    length_buckets: optional increasing upper bounds of label length, e.g.
++        [15, 40, 60]. Adds acc_len_*, ned_len_* and n_len_* per bucket
++        (0-15, 16-40, 41-60, 61+); empty buckets are not reported.
++    """
++
+     def __init__(
+-        self, main_indicator="acc", is_filter=False, ignore_space=True, **kwargs
++        self,
++        main_indicator="acc",
++        is_filter=False,
++        ignore_space=True,
++        length_buckets=None,
++        **kwargs,
+     ):
+         self.main_indicator = main_indicator
+         self.is_filter = is_filter
+         self.ignore_space = ignore_space
++        self.length_buckets = list(length_buckets) if length_buckets else None
++        self.bucket_names = (
++            length_bucket_names(self.length_buckets) if self.length_buckets else []
++        )
+         self.eps = 1e-5
+         self.reset()
+ 
+@@ -48,10 +82,16 @@ class RecMetric(object):
+             if self.is_filter:
+                 pred = self._normalize_text(pred)
+                 target = self._normalize_text(target)
+-            norm_edit_dis += Levenshtein.normalized_distance(pred, target)
++            dist = Levenshtein.normalized_distance(pred, target)
++            norm_edit_dis += dist
+             if pred == target:
+                 correct_num += 1
+             all_num += 1
++            if self.length_buckets:
++                b = length_bucket_index(len(target), self.length_buckets)
++                self.bucket_correct[b] += int(pred == target)
++                self.bucket_all[b] += 1
++                self.bucket_edit_dis[b] += dist
+         self.correct_num += correct_num
+         self.all_num += all_num
+         self.norm_edit_dis += norm_edit_dis
+@@ -69,13 +109,25 @@ class RecMetric(object):
+         """
+         acc = 1.0 * self.correct_num / (self.all_num + self.eps)
+         norm_edit_dis = 1 - self.norm_edit_dis / (self.all_num + self.eps)
++        metric = {"acc": acc, "norm_edit_dis": norm_edit_dis}
++        for b, name in enumerate(self.bucket_names):
++            n = self.bucket_all[b]
++            if n == 0:
++                continue
++            metric["acc_len_" + name] = 1.0 * self.bucket_correct[b] / n
++            metric["ned_len_" + name] = 1.0 - self.bucket_edit_dis[b] / n
++            metric["n_len_" + name] = float(n)
+         self.reset()
+-        return {"acc": acc, "norm_edit_dis": norm_edit_dis}
++        return metric
+ 
+     def reset(self):
+         self.correct_num = 0
+         self.all_num = 0
+         self.norm_edit_dis = 0
++        n_buckets = len(self.bucket_names)
++        self.bucket_correct = [0] * n_buckets
++        self.bucket_all = [0] * n_buckets
++        self.bucket_edit_dis = [0.0] * n_buckets
+ 
+ 
+ class CNTMetric(object):
+diff --git a/ppocr/modeling/backbones/rec_hgnet.py b/ppocr/modeling/backbones/rec_hgnet.py
+index d33e1dc..1b5d00f 100644
+--- a/ppocr/modeling/backbones/rec_hgnet.py
++++ b/ppocr/modeling/backbones/rec_hgnet.py
+@@ -14,12 +14,13 @@
+ 
+ import paddle
+ import paddle.nn as nn
+-import paddle.nn.functional as F
+ from paddle.nn.initializer import KaimingNormal, Constant
+ from paddle.nn import Conv2D, BatchNorm2D, ReLU, AdaptiveAvgPool2D, MaxPool2D
+ from paddle.regularizer import L2Decay
+ from paddle import ParamAttr
+ 
++from ppocr.modeling.backbones.rec_seq_pool import check_train_seq_len, rec_seq_pool
++
+ kaiming_normal_ = KaimingNormal()
+ zeros_ = Constant(value=0.0)
+ ones_ = Constant(value=1.0)
+@@ -203,6 +204,8 @@ class PPHGNet(nn.Layer):
+         class_expand: int=2048. Number of channels for the last 1x1 convolutional layer.
+         dropout_prob: float. Parameters of dropout, 0.0 means dropout is not used.
+         class_num: int=1000. The number of classes.
++        train_seq_len: int=40. Rec: CTC sequence length in training; -1 makes it
++            proportional to the width, as in inference (see rec_seq_pool).
+     Returns:
+         model: nn.Layer. Specific PPHGNet model depends on args.
+     """
+@@ -215,8 +218,11 @@ class PPHGNet(nn.Layer):
+         in_channels=3,
+         det=False,
+         out_indices=None,
++        train_seq_len=40,
+     ):
+         super().__init__()
++        check_train_seq_len(train_seq_len)
++        self.train_seq_len = train_seq_len
+         self.det = det
+         self.out_indices = out_indices if out_indices is not None else [0, 1, 2, 3]
+ 
+@@ -290,10 +296,7 @@ class PPHGNet(nn.Layer):
+         if self.det:
+             return out
+ 
+-        if self.training:
+-            x = F.adaptive_avg_pool2d(x, [1, 40])
+-        else:
+-            x = F.avg_pool2d(x, [3, 2])
++        x = rec_seq_pool(x, self.train_seq_len, self.training)
+         return x
+ 
+ 
+diff --git a/ppocr/modeling/backbones/rec_lcnetv3.py b/ppocr/modeling/backbones/rec_lcnetv3.py
+index 387c761..e6d748f 100644
+--- a/ppocr/modeling/backbones/rec_lcnetv3.py
++++ b/ppocr/modeling/backbones/rec_lcnetv3.py
+@@ -34,6 +34,7 @@ from paddle.nn import (
+ )
+ from paddle.regularizer import L2Decay
+ from ppocr.modeling.backbones.rec_hgnet import MeanPool2D
++from ppocr.modeling.backbones.rec_seq_pool import check_train_seq_len, rec_seq_pool
+ 
+ NET_CONFIG_det = {
+     "blocks2":
+@@ -408,9 +409,12 @@ class PPLCNetV3(nn.Layer):
+         lr_mult_list=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+         lab_lr=0.1,
+         det=False,
++        train_seq_len=40,
+         **kwargs,
+     ):
+         super().__init__()
++        check_train_seq_len(train_seq_len)
++        self.train_seq_len = train_seq_len
+         self.scale = scale
+         self.lr_mult_list = lr_mult_list
+         self.det = det
+@@ -560,8 +564,5 @@ class PPLCNetV3(nn.Layer):
+             out_list[3] = self.layer_list[3](out_list[3])
+             return out_list
+ 
+-        if self.training:
+-            x = F.adaptive_avg_pool2d(x, [1, 40])
+-        else:
+-            x = F.avg_pool2d(x, [3, 2])
++        x = rec_seq_pool(x, self.train_seq_len, self.training)
+         return x
+diff --git a/ppocr/modeling/backbones/rec_lcnetv4.py b/ppocr/modeling/backbones/rec_lcnetv4.py
+index 405da04..b262129 100644
+--- a/ppocr/modeling/backbones/rec_lcnetv4.py
++++ b/ppocr/modeling/backbones/rec_lcnetv4.py
+@@ -31,6 +31,8 @@ from paddle.nn import (
+ )
+ from paddle.regularizer import L2Decay
+ 
++from .rec_seq_pool import check_train_seq_len, rec_seq_pool
++
+ 
+ NET_CONFIG_DET = {
+     "tiny": {
+@@ -536,11 +538,14 @@ class PPLCNetV4(nn.Layer):
+         model_size="small",
+         in_channels=3,
+         lr_mult_list=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
++        train_seq_len=40,
+         **kwargs,
+     ):
+         super().__init__()
+         self.det = det
+         self.is_repped = False
++        check_train_seq_len(train_seq_len)
++        self.train_seq_len = train_seq_len
+ 
+         if det:
+             assert (
+@@ -634,11 +639,7 @@ class PPLCNetV4(nn.Layer):
+             x = self.blocks4(x)
+             x = self.blocks5(x)
+             x = self.blocks6(x)
+-            if self.training:
+-                x = F.adaptive_avg_pool2d(x, [1, 40])
+-            else:
+-                assert x.shape[2] >= 3, f"Feature height {x.shape[2]} < pool kernel 3."
+-                x = F.avg_pool2d(x, [3, 2])
++            x = rec_seq_pool(x, self.train_seq_len, self.training, check_height=True)
+             return x
+ 
+     def rep(self, fuse_lab=None):
+diff --git a/ppocr/modeling/backbones/rec_pphgnetv2.py b/ppocr/modeling/backbones/rec_pphgnetv2.py
+index a969f52..18ef624 100644
+--- a/ppocr/modeling/backbones/rec_pphgnetv2.py
++++ b/ppocr/modeling/backbones/rec_pphgnetv2.py
+@@ -30,6 +30,7 @@ from paddle.regularizer import L2Decay
+ 
+ from typing import Tuple, List, Dict, Union, Callable, Any
+ from ppocr.modeling.backbones.rec_donut_swin import DonutSwinModelOutput
++from ppocr.modeling.backbones.rec_seq_pool import check_train_seq_len, rec_seq_pool
+ 
+ 
+ class IdentityBasedConv1x1(nn.Conv2D):
+@@ -1308,9 +1309,12 @@ class PPHGNetV2(TheseusLayer):
+         det=False,
+         text_rec=False,
+         out_indices=None,
++        train_seq_len=40,
+         **kwargs,
+     ):
+         super().__init__()
++        check_train_seq_len(train_seq_len)
++        self.train_seq_len = train_seq_len
+         self.det = det
+         self.text_rec = text_rec
+         self.use_lab = use_lab
+@@ -1410,10 +1414,7 @@ class PPHGNetV2(TheseusLayer):
+             return out
+ 
+         if self.text_rec:
+-            if self.training:
+-                x = F.adaptive_avg_pool2d(x, [1, 40])
+-            else:
+-                x = F.avg_pool2d(x, [3, 2])
++            x = rec_seq_pool(x, self.train_seq_len, self.training)
+         return x
+ 
+ 
+diff --git a/ppocr/modeling/backbones/rec_repvit.py b/ppocr/modeling/backbones/rec_repvit.py
+index 0ef66ea..79894d5 100644
+--- a/ppocr/modeling/backbones/rec_repvit.py
++++ b/ppocr/modeling/backbones/rec_repvit.py
+@@ -76,8 +76,16 @@ class SEModule(nn.Layer):
+         rd_channels=None,
+         rd_divisor=8,
+         act_layer=nn.ReLU,
++        gate="sigmoid",
+     ):
+         super(SEModule, self).__init__()
++        # gate="none" multiplies by the raw excitation, as in some torch ports
++        # of RepSVTR (e.g. torchocr repvit_svtr); "sigmoid" is the standard SE.
++        assert gate in (
++            "sigmoid",
++            "none",
++        ), "se gate must be 'sigmoid' or 'none', got '{}'".format(gate)
++        self.gate = gate
+         if not rd_channels:
+             rd_channels = make_divisible(
+                 channels * rd_ratio, rd_divisor, round_limit=0.0
+@@ -91,6 +99,8 @@ class SEModule(nn.Layer):
+         x_se = self.fc1(x_se)
+         x_se = self.act(x_se)
+         x_se = self.fc2(x_se)
++        if self.gate == "none":
++            return x * x_se
+         return x * nn.functional.sigmoid(x_se)
+ 
+ 
+@@ -223,7 +233,17 @@ class RepVGGDW(nn.Layer):
+ 
+ 
+ class RepViTBlock(nn.Layer):
+-    def __init__(self, inp, hidden_dim, oup, kernel_size, stride, use_se, use_hs):
++    def __init__(
++        self,
++        inp,
++        hidden_dim,
++        oup,
++        kernel_size,
++        stride,
++        use_se,
++        use_hs,
++        se_gate="sigmoid",
++    ):
+         super(RepViTBlock, self).__init__()
+ 
+         self.identity = stride == 1 and inp == oup
+@@ -234,7 +254,7 @@ class RepViTBlock(nn.Layer):
+                 Conv2D_BN(
+                     inp, inp, kernel_size, stride, (kernel_size - 1) // 2, groups=inp
+                 ),
+-                SEModule(inp, 0.25) if use_se else nn.Identity(),
++                SEModule(inp, 0.25, gate=se_gate) if use_se else nn.Identity(),
+                 Conv2D_BN(inp, oup, ks=1, stride=1, pad=0),
+             )
+             self.channel_mixer = Residual(
+@@ -250,7 +270,7 @@ class RepViTBlock(nn.Layer):
+             assert self.identity
+             self.token_mixer = nn.Sequential(
+                 RepVGGDW(inp),
+-                SEModule(inp, 0.25) if use_se else nn.Identity(),
++                SEModule(inp, 0.25, gate=se_gate) if use_se else nn.Identity(),
+             )
+             self.channel_mixer = Residual(
+                 nn.Sequential(
+@@ -267,7 +287,7 @@ class RepViTBlock(nn.Layer):
+ 
+ 
+ class RepViT(nn.Layer):
+-    def __init__(self, cfgs, in_channels=3, out_indices=None):
++    def __init__(self, cfgs, in_channels=3, out_indices=None, se_gate="sigmoid"):
+         super(RepViT, self).__init__()
+         # setting of inverted residual blocks
+         self.cfgs = cfgs
+@@ -286,7 +306,16 @@ class RepViT(nn.Layer):
+             output_channel = _make_divisible(c, 8)
+             exp_size = _make_divisible(input_channel * t, 8)
+             layers.append(
+-                block(input_channel, exp_size, output_channel, k, s, use_se, use_hs)
++                block(
++                    input_channel,
++                    exp_size,
++                    output_channel,
++                    k,
++                    s,
++                    use_se,
++                    use_hs,
++                    se_gate=se_gate,
++                )
+             )
+             input_channel = output_channel
+         self.features = nn.LayerList(layers)
+@@ -346,9 +375,12 @@ class RepViT(nn.Layer):
+         self.is_repped = True
+ 
+ 
+-def RepSVTR(in_channels=3):
++def RepSVTR(in_channels=3, se_gate="sigmoid"):
+     """
+     Constructs a MobileNetV3-Large model
++
++    se_gate: "sigmoid" (default) or "none" for weights trained without the SE
++        sigmoid gate.
+     """
+     # k, t, c, SE, HS, s
+     cfgs = [
+@@ -366,7 +398,7 @@ def RepSVTR(in_channels=3):
+         [3, 2, 384, 1, 1, 1],
+         [3, 2, 384, 0, 1, 1],
+     ]
+-    return RepViT(cfgs, in_channels=in_channels)
++    return RepViT(cfgs, in_channels=in_channels, se_gate=se_gate)
+ 
+ 
+ def RepSVTR_det(in_channels=3, out_indices=[2, 5, 10, 13]):
+diff --git a/ppocr/modeling/backbones/rec_seq_pool.py b/ppocr/modeling/backbones/rec_seq_pool.py
+new file mode 100644
+index 0000000..f0d09ef
+--- /dev/null
++++ b/ppocr/modeling/backbones/rec_seq_pool.py
+@@ -0,0 +1,48 @@
++# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#    http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import paddle.nn.functional as F
++
++__all__ = ["rec_seq_pool", "check_train_seq_len"]
++
++
++def check_train_seq_len(train_seq_len):
++    assert (
++        train_seq_len == -1 or train_seq_len > 0
++    ), "train_seq_len must be -1 (proportional to width) or > 0, got {}".format(
++        train_seq_len
++    )
++
++
++def rec_seq_pool(x, train_seq_len=40, training=True, check_height=False):
++    """Pool [B, C, H, W] recognition features to the [B, C, 1, T] CTC sequence.
++
++    Inference: avg_pool [3, 2], so T = W // 2 (H must be 3, i.e. 48 px input).
++    Training:
++        train_seq_len > 0  -> fixed T = train_seq_len (legacy behaviour, 40);
++        train_seq_len == -1 -> T = W // 2, the same as inference, so long text
++                               lines still fit into CTC (it needs T >= label length).
++    """
++    if not training:
++        if check_height:
++            assert x.shape[2] >= 3, f"Feature height {x.shape[2]} < pool kernel 3."
++        return F.avg_pool2d(x, [3, 2])
++    if train_seq_len == -1:
++        width = x.shape[3]
++        assert width > 0, (
++            "train_seq_len=-1 needs a known feature width at train time, got {}; "
++            "it is not supported with Global.to_static".format(width)
++        )
++        return F.adaptive_avg_pool2d(x, [1, max(1, width // 2)])
++    return F.adaptive_avg_pool2d(x, [1, train_seq_len])
+diff --git a/ppocr/utils/export_model.py b/ppocr/utils/export_model.py
+index e5edb04..1024554 100644
+--- a/ppocr/utils/export_model.py
++++ b/ppocr/utils/export_model.py
+@@ -38,6 +38,30 @@ def setup_orderdict():
+     yaml.add_representer(OrderedDict, represent_dictionary_order)
+ 
+ 
++REC_RESIZE_OPS = ("RecResizeImg", "SVTRRecResizeImg", "RobustScannerRecResizeImg")
++
++
++def infer_preprocess_ops(config):
++    """Eval transforms written to inference.yml as PreProcess.
++
++    Recognition Eval through MultiScaleSampler resizes images in the dataset
++    (each batch at its own aspect ratio), so its transforms have no resize op,
++    while inference (PaddleX) needs RecResizeImg to know the input height.
++    Add it with the first sampler scale ([w, h]) in that case.
++    """
++    eval_cfg = config["Eval"]
++    ops = copy.deepcopy(eval_cfg["dataset"]["transforms"])
++    if config["Architecture"].get("model_type") != "rec" or "sampler" not in eval_cfg:
++        return ops
++    if any(name in op for op in ops for name in REC_RESIZE_OPS):
++        return ops
++    scale = eval_cfg["sampler"]["scales"][0]
++    width, height = (scale, scale) if isinstance(scale, int) else scale[:2]
++    resize = {"RecResizeImg": {"image_shape": [3, height, width]}}
++    keep_idx = next((i for i, op in enumerate(ops) if "KeepKeys" in op), len(ops))
++    return ops[:keep_idx] + [resize] + ops[keep_idx:]
++
++
+ def dump_infer_config(config, path, logger):
+     setup_orderdict()
+     infer_cfg = OrderedDict()
+@@ -107,7 +131,7 @@ def dump_infer_config(config, path, logger):
+         if common_dynamic_shapes:
+             infer_cfg["Hpi"] = hpi_config
+ 
+-    infer_cfg["PreProcess"] = {"transform_ops": config["Eval"]["dataset"]["transforms"]}
++    infer_cfg["PreProcess"] = {"transform_ops": infer_preprocess_ops(config)}
+     postprocess = OrderedDict()
+     for k, v in config["PostProcess"].items():
+         if config["Architecture"].get("algorithm") in [
+diff --git a/ppocr/utils/save_load.py b/ppocr/utils/save_load.py
+index 73e79bc..1cc1155 100644
+--- a/ppocr/utils/save_load.py
++++ b/ppocr/utils/save_load.py
+@@ -63,6 +63,20 @@ def _mkdir_if_not_exist(path, logger):
+                 raise OSError("Failed to mkdir {}".format(path))
+ 
+ 
++def resume_position(states_dict):
++    """(epoch to start from, batches of it to skip) for a checkpoint's .states.
++
++    A checkpoint saved at the end of an epoch resumes at the next one; one saved
++    inside an epoch (Global.save_batch_step) carries step_in_epoch and resumes the
++    same epoch, skipping the batches it has already trained.
++    """
++    epoch = states_dict.get("epoch")
++    if epoch is None:
++        return None, 0
++    step = states_dict.get("step_in_epoch") or 0
++    return (epoch, step) if step else (epoch + 1, 0)
++
++
+ def load_model(config, model, optimizer=None, model_type="det", ema=None):
+     """
+     load model from checkpoint or pretrained_model
+@@ -158,8 +172,16 @@ def load_model(config, model, optimizer=None, model_type="det", ema=None):
+                 states_dict = pickle.load(f, encoding="latin1")
+             best_model_dict = states_dict.get("best_model_dict", {})
+             best_model_dict["acc"] = 0.0
+-            if "epoch" in states_dict:
+-                best_model_dict["start_epoch"] = states_dict["epoch"] + 1
++            start_epoch, skip_batches = resume_position(states_dict)
++            if start_epoch is not None:
++                best_model_dict["start_epoch"] = start_epoch
++            if skip_batches:
++                best_model_dict["skip_batches"] = skip_batches
++                logger.info(
++                    "checkpoint saved inside epoch {}: resume it after {} batches".format(
++                        start_epoch, skip_batches
++                    )
++                )
+         logger.info("resume from {}".format(checkpoints))
+ 
+         # Restore EMA state if available
+diff --git a/tests/ppocr/test_export_preprocess.py b/tests/ppocr/test_export_preprocess.py
+new file mode 100644
+index 0000000..ba928e0
+--- /dev/null
++++ b/tests/ppocr/test_export_preprocess.py
+@@ -0,0 +1,71 @@
++# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import pytest
++
++from ppocr.utils.export_model import infer_preprocess_ops
++
++DECODE = {"DecodeImage": {"img_mode": "BGR", "channel_first": False}}
++ENCODE = {"MultiLabelEncode": {"gtc_encode": "NRTRLabelEncode"}}
++KEEP = {"KeepKeys": {"keep_keys": ["image", "label_ctc"]}}
++
++
++def _config(transforms, sampler=None, model_type="rec"):
++    eval_cfg = {"dataset": {"transforms": transforms}}
++    if sampler is not None:
++        eval_cfg["sampler"] = sampler
++    return {"Architecture": {"model_type": model_type}, "Eval": eval_cfg}
++
++
++def test_sampler_eval_gets_resize_before_keep_keys():
++    config = _config(
++        [DECODE, ENCODE, KEEP],
++        sampler={"name": "MultiScaleSampler", "scales": [[320, 48]]},
++    )
++    ops = infer_preprocess_ops(config)
++    assert ops == [
++        DECODE,
++        ENCODE,
++        {"RecResizeImg": {"image_shape": [3, 48, 320]}},
++        KEEP,
++    ]
++    # the training config itself is not modified
++    assert len(config["Eval"]["dataset"]["transforms"]) == 3
++
++
++def test_existing_resize_kept():
++    resize = {"RecResizeImg": {"image_shape": [3, 48, 320]}}
++    config = _config(
++        [DECODE, ENCODE, resize, KEEP],
++        sampler={"name": "MultiScaleSampler", "scales": [[320, 32]]},
++    )
++    assert infer_preprocess_ops(config) == [DECODE, ENCODE, resize, KEEP]
++
++
++@pytest.mark.parametrize(
++    "config",
++    [
++        _config([DECODE, ENCODE, KEEP]),  # no sampler
++        _config([DECODE, KEEP], sampler={"scales": [[640, 640]]}, model_type="det"),
++    ],
++)
++def test_unchanged_without_rec_sampler(config):
++    assert infer_preprocess_ops(config) == config["Eval"]["dataset"]["transforms"]
++
++
++def test_int_scale():
++    config = _config([DECODE, KEEP], sampler={"scales": [48]})
++    assert infer_preprocess_ops(config)[1] == {
++        "RecResizeImg": {"image_shape": [3, 48, 48]}
++    }
+diff --git a/tests/ppocr/test_multi_scale_sampler.py b/tests/ppocr/test_multi_scale_sampler.py
+new file mode 100644
+index 0000000..2df87bf
+--- /dev/null
++++ b/tests/ppocr/test_multi_scale_sampler.py
+@@ -0,0 +1,525 @@
++# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import logging
++import random
++
++import cv2
++import numpy as np
++import pytest
++
++from ppocr.data import build_dataloader
++from ppocr.data.multi_scale_sampler import MultiScaleSampler
++from ppocr.data.simple_dataset import MultiScaleDataSet, SimpleDataSet
++
++np.random.seed(42)
++random.seed(42)
++
++LOGGER = logging.getLogger("test_multi_scale_sampler")
++
++
++class FakeSource:
++    """Minimal stand-in for MultiScaleDataSet as seen by the sampler."""
++
++    def __init__(self, ratios, ds_width=True, seed=None):
++        self.wh_ratio = np.asarray(ratios, dtype="float64")
++        self.wh_ratio_sort = np.argsort(self.wh_ratio)
++        self.data_idx_order_list = list(range(len(ratios)))
++        self.ds_width = ds_width
++        self.seed = seed
++
++    def __len__(self):
++        return len(self.wh_ratio)
++
++
++def _sampler(source, **kwargs):
++    params = dict(scales=[[320, 48]], first_bs=4, fix_bs=True, max_w=1600)
++    params.update(kwargs)
++    return MultiScaleSampler(source, **params)
++
++
++def _file_ids(source, batch):
++    ids = []
++    for item in batch:
++        is_sorted = item[4] if len(item) > 4 else item[3] is not None
++        ids.append(
++            source.wh_ratio_sort[item[2]]
++            if is_sorted
++            else source.data_idx_order_list[item[2]]
++        )
++    return np.asarray(ids)
++
++
++@pytest.fixture
++def source():
++    return FakeSource(np.random.uniform(0.5, 40, size=8000))
++
++
++class TestSortedBatchRatio:
++    def test_default_keeps_legacy_tuples(self, source):
++        sampler = _sampler(source)
++        for batch in sampler.batchs_in_one_epoch:
++            assert all(len(item) == 4 for item in batch)
++            ratios = source.wh_ratio[_file_ids(source, batch)]
++            expected = min(ratios.mean(), 1600 / 48)
++            assert batch[0][3] == pytest.approx(expected)
++
++    def test_default_batches_are_sorted(self, source):
++        batch = _sampler(source).batchs_in_one_epoch[0]
++        ratios = source.wh_ratio[_file_ids(source, batch)]
++        assert np.all(np.diff(ratios) >= 0)
++
++    def test_share_of_sorted_batches(self, source):
++        sampler = _sampler(source, sorted_batch_ratio=0.5)
++        flags = [batch[0][4] for batch in sampler.batchs_in_one_epoch]
++        assert len(flags) == 2000
++        assert 0.45 <= np.mean(flags) <= 0.55
++
++    @pytest.mark.parametrize("ratio", [0.0, 0.5])
++    def test_each_image_once_per_epoch(self, source, ratio):
++        sampler = _sampler(source, sorted_batch_ratio=ratio)
++        ids = np.concatenate(
++            [_file_ids(source, b) for b in sampler.batchs_in_one_epoch]
++        )
++        assert sorted(ids.tolist()) == list(range(len(source)))
++
++    def test_shuffled_batches_use_fixed_width(self, source):
++        sampler = _sampler(source, sorted_batch_ratio=0.0)
++        for batch in sampler.batchs_in_one_epoch:
++            assert all(item[3] is None and item[4] is False for item in batch)
++
++    def test_sorted_batches_have_similar_ratio(self, source):
++        sampler = _sampler(source, sorted_batch_ratio=0.5)
++        sorted_spread, shuffled_spread = [], []
++        for batch in sampler.batchs_in_one_epoch:
++            ratios = source.wh_ratio[_file_ids(source, batch)]
++            spread = sorted_spread if batch[0][4] else shuffled_spread
++            spread.append(np.ptp(ratios))
++        assert np.mean(sorted_spread) < 0.1 * np.mean(shuffled_spread)
++
++    def test_redrawn_every_epoch(self, source):
++        sampler = _sampler(source, sorted_batch_ratio=0.5)
++        first = [b[0][4] for b in sampler.batchs_in_one_epoch]
++        list(iter(sampler))
++        second = [b[0][4] for b in sampler.batchs_in_one_epoch]
++        assert first != second
++
++    def test_two_ranks_cover_dataset_once(self, source, monkeypatch):
++        import paddle.distributed as dist
++
++        monkeypatch.setattr(dist, "get_world_size", lambda: 2)
++        ids, sorted_flags = [], []
++        for rank in (0, 1):
++            monkeypatch.setattr(dist, "get_rank", lambda r=rank: r)
++            random.seed(100 + rank)  # batch_list order differs between ranks
++            sampler = _sampler(source, sorted_batch_ratio=0.5)
++            batches = sampler.batchs_in_one_epoch
++            ids += [_file_ids(source, b) for b in batches]
++            sorted_flags.append(sorted(b[0][4] for b in batches))
++        ids = np.concatenate(ids)
++        assert sorted(ids.tolist()) == list(range(len(source)))
++        assert sorted_flags[0] == sorted_flags[1]
++
++    @pytest.mark.parametrize("ratio", [0.01, 0.99])
++    def test_tiny_dataset_keeps_batch_count(self, ratio):
++        source = FakeSource([1.0, 5.0, 2.0, 9.0, 3.0])
++        sampler = _sampler(source, first_bs=4, sorted_batch_ratio=ratio)
++        for _ in range(5):
++            list(iter(sampler))
++            batches = sampler.batchs_in_one_epoch
++            assert len(batches) == len(sampler)
++            assert all(len(b) == 4 for b in batches)
++
++    @pytest.mark.parametrize("bad", [-0.1, 1.5])
++    def test_out_of_range(self, source, bad):
++        with pytest.raises(AssertionError, match="sorted_batch_ratio"):
++            _sampler(source, sorted_batch_ratio=bad)
++
++    def test_requires_ds_width(self):
++        with pytest.raises(AssertionError, match="ds_width"):
++            _sampler(FakeSource([1.0] * 10, ds_width=False), sorted_batch_ratio=0.5)
++
++
++class TestPadToLongest:
++    def test_sorted_batch_uses_max_ratio(self, source):
++        sampler = _sampler(source, pad_to_longest=True)
++        for batch in sampler.batchs_in_one_epoch:
++            ratios = source.wh_ratio[_file_ids(source, batch)]
++            assert batch[0][3] == pytest.approx(min(ratios.max(), 1600 / 48))
++
++    def test_capped_by_max_w(self):
++        source = FakeSource([2.0, 3.0, 30.0, 30.0])
++        batch = _sampler(source, pad_to_longest=True, max_w=960).batchs_in_one_epoch[0]
++        assert batch[0][3] == pytest.approx(960 / 48)
++
++    def test_equal_ratios(self):
++        source = FakeSource([5.0] * 4)
++        batch = _sampler(source, pad_to_longest=True).batchs_in_one_epoch[0]
++        assert batch[0][3] == pytest.approx(5.0)
++
++    def test_shuffled_batches_get_own_width(self, source):
++        sampler = _sampler(source, sorted_batch_ratio=0.0, pad_to_longest=True)
++        for batch in sampler.batchs_in_one_epoch:
++            ratios = source.wh_ratio[_file_ids(source, batch)]
++            assert batch[0][4] is False
++            assert batch[0][3] == pytest.approx(min(ratios.max(), 1600 / 48))
++
++
++class TestEvalMode:
++    def test_eval_is_sorted_and_not_split(self, source, monkeypatch):
++        import paddle.distributed as dist
++
++        monkeypatch.setattr(dist, "get_world_size", lambda: 2)
++        monkeypatch.setattr(dist, "get_rank", lambda: 1)
++        sampler = _sampler(source, is_training=False, pad_to_longest=True)
++        ids = np.concatenate(
++            [_file_ids(source, b) for b in sampler.batchs_in_one_epoch]
++        )
++        assert sorted(ids.tolist()) == list(range(len(source)))
++        assert np.all(np.diff(source.wh_ratio[ids]) >= 0)
++
++    def test_eval_last_batch_not_padded(self):
++        source = FakeSource(np.random.uniform(0.5, 40, size=10))
++        sampler = _sampler(source, is_training=False)
++        sizes = [len(b) for b in sampler.batchs_in_one_epoch]
++        assert sizes == [4, 4, 2]
++        ids = np.concatenate([_file_ids(source, b) for b in iter(sampler)])
++        assert sorted(ids.tolist()) == list(range(10))
++
++    def test_eval_ignores_sorted_batch_ratio(self, source):
++        sampler = _sampler(source, is_training=False, sorted_batch_ratio=0.3)
++        assert all(len(item) == 4 for b in sampler.batchs_in_one_epoch for item in b)
++
++    def test_eval_order_is_fixed(self, source):
++        sampler = _sampler(source, is_training=False)
++        first = [b[0][2] for b in iter(sampler)]
++        second = [b[0][2] for b in iter(sampler)]
++        assert first == second
++        assert first == sorted(first)
++
++
++# ---------------------------------------------------------------------------
++# MultiScaleDataSet / build_dataloader on synthetic images
++# ---------------------------------------------------------------------------
++
++SIZES = [(48, 40), (48, 100), (48, 200), (48, 480), (48, 960), (48, 1500)]
++
++
++@pytest.fixture
++def label_file(tmp_path):
++    lines = []
++    for i, (h, w) in enumerate(SIZES):
++        name = f"img_{i}.png"
++        cv2.imwrite(str(tmp_path / name), np.full((h, w, 3), 200, dtype=np.uint8))
++        lines.append(f"{name}\ttext{i}\t{w}\t{h}")
++    path = tmp_path / "label_w_h.txt"
++    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
++    return path
++
++
++def _config(label_file, mode="Eval", sampler=None):
++    section = {
++        "dataset": {
++            "name": "MultiScaleDataSet",
++            "ds_width": True,
++            "data_dir": str(label_file.parent),
++            "label_file_list": [str(label_file)],
++            "transforms": [
++                {"DecodeImage": {"img_mode": "BGR", "channel_first": False}},
++                {"KeepKeys": {"keep_keys": ["image", "valid_ratio"]}},
++            ],
++        },
++        "loader": {
++            "shuffle": False,
++            "drop_last": False,
++            "batch_size_per_card": 2,
++            "num_workers": 0,
++        },
++    }
++    if sampler is not None:
++        section["sampler"] = sampler
++    return {"Global": {}, mode: section}
++
++
++
++def _con_aug_config(label_file, ext_data_num=3):
++    config = _config(label_file, mode="Train")
++    dataset = config["Train"]["dataset"]
++    dataset["ext_op_transform_idx"] = 1
++    dataset["transforms"].insert(
++        1,
++        {
++            "RecConAug": {
++                "prob": 1.0,
++                "ext_data_num": ext_data_num,
++                "image_shape": [48, 2560, 3],
++                "max_text_length": 25,
++                "add_space": True,
++                "fit_batch_width": True,
++                "ctc_stride": 8,
++                "skip_unfit": True,
++            }
++        },
++    )
++    return config
++
++
++class TestLazyExtData:
++    def test_candidates_are_lazy_with_label_ratio(self, label_file):
++        from ppocr.data.simple_dataset import LazyExtSample
++
++        ds = MultiScaleDataSet(_con_aug_config(label_file), "Train", LOGGER, seed=0)
++        ext = ds.get_ext_data()
++        assert len(ext) == 3 and all(isinstance(e, LazyExtSample) for e in ext)
++        by_label = {f"text{i}": w / h for i, (h, w) in enumerate(SIZES)}
++        for e in ext:
++            assert e.wh_ratio == pytest.approx(by_label[e.label])
++            loaded = e.load()
++            assert loaded["label"] == e.label
++            assert loaded["image"].shape[1] / loaded["image"].shape[0] == pytest.approx(
++                e.wh_ratio
++            )
++
++    def test_missing_image_loads_none(self, label_file):
++        ds = MultiScaleDataSet(_con_aug_config(label_file), "Train", LOGGER, seed=0)
++        (label_file.parent / "img_0.png").unlink()
++        ext = ds.get_ext_data()[0]
++        ext.img_path = str(label_file.parent / "img_0.png")
++        assert ext.load() is None
++
++    def test_only_glued_candidates_are_read(self, label_file, monkeypatch):
++        import ppocr.data.simple_dataset as sd
++
++        reads = []
++        real = sd._load_image_bytes
++        monkeypatch.setattr(sd, "_load_image_bytes", lambda p: reads.append(p) or real(p))
++        ds = MultiScaleDataSet(_con_aug_config(label_file, 5), "Train", LOGGER, seed=0)
++        # narrow batch (w/h 2): nothing can be glued to the 100 px line
++        image, _ = ds[(96, 48, 1, 2.0, False)]
++        assert image.shape == (3, 48, 96)
++        assert len(reads) == 1  # the sample itself, no candidate was read
++
++
++class TestMultiScaleDataSet:
++    @pytest.fixture
++    def dataset(self, label_file):
++        return MultiScaleDataSet(_config(label_file), "Eval", LOGGER)
++
++    def test_batch_shape_passed_to_transforms(self, dataset, monkeypatch):
++        import ppocr.data.simple_dataset as sd
++
++        seen = []
++        real_transform = sd.transform
++
++        def spy(data, ops=None):
++            seen.append(data.get("batch_shape"))
++            return real_transform(data, ops)
++
++        monkeypatch.setattr(sd, "transform", spy)
++        dataset[(320, 48, 1, 10.0, False)]
++        dataset[(320, 32, 0, None)]
++        assert seen[0] == (48, 480)
++        assert (32, 320) in seen
++
++    def test_legacy_four_tuple_uses_sorted_index(self, dataset):
++        # position 5 in ratio order is the widest image (1500 / 48 -> 31)
++        image, _ = dataset[(320, 48, 5, 31.25)]
++        assert image.shape == (3, 48, 48 * 31)
++
++    def test_legacy_tuple_without_ratio(self, dataset):
++        image, _ = dataset[(320, 48, 0, None)]
++        assert image.shape == (3, 48, 320)
++
++    def test_five_tuple_shuffled_index(self, dataset):
++        # index 1 in data order is the 100 px image, padded to ratio 10
++        image, valid_ratio = dataset[(320, 48, 1, 10.0, False)]
++        assert image.shape == (3, 48, 480)
++        assert valid_ratio == pytest.approx(100 / 480, abs=0.01)
++
++    def test_five_tuple_sorted_index(self, dataset):
++        image, valid_ratio = dataset[(320, 48, 5, 31.25, True)]
++        assert image.shape == (3, 48, 48 * 31)
++        assert valid_ratio == pytest.approx(1.0)
++
++
++def test_build_dataloader_eval_with_sampler(label_file):
++    sampler = {
++        "name": "MultiScaleSampler",
++        "scales": [[320, 48]],
++        "first_bs": 2,
++        "fix_bs": True,
++        "is_training": False,
++        "max_w": 2400,
++        "pad_to_longest": True,
++    }
++    loader = build_dataloader(
++        _config(label_file, sampler=sampler), "Eval", "cpu", LOGGER
++    )
++    widths = [batch[0].shape[3] for batch in loader]
++    assert len(widths) == 3
++    # ratio-sorted batches in a fixed order, each as wide as its longest image
++    assert widths == [48 * 2, 48 * 10, 48 * 31]
++
++
++# ---------------------------------------------------------------------------
++# ratio_list (per-epoch subsampling of label files) with MultiScaleDataSet
++# ---------------------------------------------------------------------------
++
++
++@pytest.fixture
++def two_files(tmp_path):
++    """File A: 40 narrow lines (w/h 1-10), file B: 40 wide lines (w/h 20-40)."""
++    rng = random.Random(0)
++    paths = {}
++    for name, (lo, hi) in {"A": (1, 10), "B": (20, 40)}.items():
++        lines = []
++        for i in range(40):
++            w, h = int(rng.uniform(lo, hi) * 16), 16
++            fn = "{}_{}.png".format(name, i)
++            cv2.imwrite(str(tmp_path / fn), np.full((h, w, 3), 255, np.uint8))
++            lines.append("{}\t{}_{}\t{}\t{}".format(fn, name, i, w, h))
++        path = tmp_path / "{}.txt".format(name)
++        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
++        paths[name] = str(path)
++    return tmp_path, paths
++
++
++def _ratio_config(two_files, ratio_list, ds_width, name="MultiScaleDataSet"):
++    data_dir, paths = two_files
++    return {
++        "Global": {},
++        "Train": {
++            "dataset": {
++                "name": name,
++                "ds_width": ds_width,
++                "data_dir": str(data_dir),
++                "label_file_list": [paths["A"], paths["B"]],
++                "ratio_list": ratio_list,
++                "transforms": [
++                    {"DecodeImage": {"img_mode": "BGR", "channel_first": False}},
++                    {"KeepKeys": {"keep_keys": ["label"]}},
++                ],
++            },
++            "loader": {
++                "shuffle": True,
++                "drop_last": False,
++                "batch_size_per_card": 8,
++                "num_workers": 0,
++            },
++        },
++    }
++
++
++def _epoch_labels(ds, sampler):
++    return [ds[item][0] for batch in sampler for item in batch]
++
++
++def _by_file(labels):
++    return {f: sum(l.startswith(f) for l in labels) for f in ("A", "B")}
++
++
++class TestRatioList:
++    @pytest.mark.parametrize("ds_width", [False, True])
++    @pytest.mark.parametrize(
++        "ratio_list,expected", [([1.0, 0.5], (40, 20)), ([0.5, 1.0], (20, 40))]
++    )
++    def test_same_sample_as_simple_dataset(
++        self, two_files, ds_width, ratio_list, expected
++    ):
++        ms = MultiScaleDataSet(
++            _ratio_config(two_files, ratio_list, ds_width), "Train", LOGGER, seed=0
++        )
++        simple = SimpleDataSet(
++            _ratio_config(two_files, ratio_list, False, "SimpleDataSet"),
++            "Train",
++            LOGGER,
++            seed=0,
++        )
++        sampler = MultiScaleSampler(
++            ms, scales=[[320, 16]], first_bs=4, fix_bs=True, max_w=2000, seed=0
++        )
++        labels = _epoch_labels(ms, sampler)
++        assert _by_file(labels) == {"A": expected[0], "B": expected[1]}
++        reference = {simple[i][0] for i in range(len(simple))}
++        assert set(labels) == reference
++
++    @pytest.mark.parametrize("ds_width", [False, True])
++    def test_sample_changes_every_epoch(self, two_files, ds_width):
++        ds = MultiScaleDataSet(
++            _ratio_config(two_files, [1.0, 0.5], ds_width), "Train", LOGGER, seed=0
++        )
++        sampler = MultiScaleSampler(
++            ds, scales=[[320, 16]], first_bs=4, fix_bs=True, max_w=2000, seed=0
++        )
++        first = {l for l in _epoch_labels(ds, sampler) if l.startswith("B")}
++        ds.reset_data_lines(seed=1, epoch=1)  # what tools/program.py does
++        second = {l for l in _epoch_labels(ds, sampler) if l.startswith("B")}
++        assert len(first) == len(second) == 20
++        assert first != second
++
++    def test_sorted_batches_follow_epoch_sample(self, two_files):
++        ds = MultiScaleDataSet(
++            _ratio_config(two_files, [0.5, 0.5], True), "Train", LOGGER, seed=0
++        )
++        sampler = MultiScaleSampler(
++            ds, scales=[[320, 16]], first_bs=4, fix_bs=True, max_w=2000, seed=0
++        )
++        ds.reset_data_lines(seed=3, epoch=3)
++        sampled = {
++            ds._all_lines[g].decode("utf-8").split("\t")[1] for g in ds._index_map
++        }
++        seen = []
++        for batch in sampler:
++            assert all(item[4] if len(item) > 4 else True for item in batch)
++            ratios = [ds.wh_ratio[ds.wh_ratio_sort[item[2]]] for item in batch]
++            assert ratios == sorted(ratios)
++            seen += [ds[item][0] for item in batch]
++        assert set(seen) == sampled
++
++    def test_worker_copy_serves_same_lines(self, two_files):
++        main = MultiScaleDataSet(
++            _ratio_config(two_files, [1.0, 0.5], True), "Train", LOGGER, seed=0
++        )
++        worker = MultiScaleDataSet(
++            _ratio_config(two_files, [1.0, 0.5], True), "Train", LOGGER, seed=0
++        )
++        main.reset_data_lines(seed=2, epoch=2)
++        worker._shared_epoch.value = 2  # a worker only sees the shared epoch
++        for pos in range(len(main)):
++            item = (320, 16, pos, 10.0, True)
++            assert worker[item][0] == main[item][0]
++
++    def test_without_ratio_list_unchanged(self, two_files):
++        ds = MultiScaleDataSet(
++            _ratio_config(two_files, [1.0, 1.0], True), "Train", LOGGER, seed=0
++        )
++        assert ds._index_map is None and len(ds) == 80
++        assert ds.wh_version == 1
++        np.testing.assert_array_equal(ds.wh_ratio_sort, np.argsort(ds.wh_ratio))
++
++
++class TestSkipBatches:
++    """Resume inside an epoch: the sampler drops the first batches of one epoch, by index only."""
++
++    def test_skip_drops_first_batches_of_one_epoch(self, source):
++        full = list(_sampler(source))
++        resumed = _sampler(source)
++        resumed.skip_batches = 3
++        assert list(resumed) == full[3:]
++        assert len(list(resumed)) == len(full)  # the next epoch is whole again
++
++    def test_skip_past_the_end_yields_nothing(self, source):
++        sampler = _sampler(source)
++        sampler.skip_batches = 10**6
++        assert list(sampler) == []
+diff --git a/tests/ppocr/test_rec_con_aug.py b/tests/ppocr/test_rec_con_aug.py
+new file mode 100644
+index 0000000..22dcb2d
+--- /dev/null
++++ b/tests/ppocr/test_rec_con_aug.py
+@@ -0,0 +1,647 @@
++# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import math
++import os
++import random
++
++import numpy as np
++import pytest
++
++from ppocr.data.imaug.rec_img_aug import (
++    RecAug,
++    RecConAug,
++    _ink_mask,
++    _ink_threshold,
++    _n_components,
++    add_edge_lines,
++    change_stroke,
++    downscale_upscale,
++    jpeg_compress,
++    max_rotation_deg,
++    pick_edge_sides,
++    rotate_text,
++)
++from ppocr.data.imaug.text_image_aug import tia_distort
++
++np.random.seed(42)
++random.seed(42)
++
++NO_BDA = dict(
++    crop_prob=0,
++    reverse_prob=0,
++    noise_prob=0,
++    jitter_prob=0,
++    blur_prob=0,
++    hsv_aug_prob=0,
++)
++
++
++def _text_image(w, h=48, bg=255, fg=0):
++    img = np.full((h, w, 3), bg, dtype=np.uint8)
++    img[h // 4 : -h // 4, 4:-4] = fg  # "ink" away from the edges
++    return img
++
++
++def _data(label, w, ext=(), bg=255, fg=0):
++    return {
++        "image": _text_image(w, bg=bg, fg=fg),
++        "label": label,
++        "ext_data": [
++            {"image": _text_image(ew, bg=bg, fg=fg), "label": el} for el, ew in ext
++        ],
++    }
++
++
++def _aug(**kwargs):
++    params = dict(prob=1.0, image_shape=(48, 2000, 3), max_text_length=50)
++    params.update(kwargs)
++    return RecConAug(**params)
++
++
++class TestRecConAugDefault:
++    def test_glues_without_space(self):
++        out = _aug()(_data("a", 100, [("b", 60)]))
++        assert out["label"] == "ab"
++        assert out["image"].shape == (48, 160, 3)
++        assert "ext_data" not in out
++
++    def test_prob_zero_returns_input(self):
++        out = _aug(prob=0.0)(_data("a", 100, [("b", 60)]))
++        assert out["label"] == "a"
++        assert out["image"].shape == (48, 100, 3)
++
++    def test_length_limit(self):
++        out = _aug(max_text_length=4)(_data("ab", 100, [("abc", 60)]))
++        assert out["label"] == "ab"
++
++    def test_ratio_limit(self):
++        out = _aug(image_shape=(48, 320, 3))(_data("a", 200, [("b", 200)]))
++        assert out["label"] == "a"
++
++
++class TestRecConAugSpace:
++    def test_space_and_gap(self):
++        out = _aug(add_space=True, space_width_range=(16, 80))(
++            _data("a", 100, [("b", 60)])
++        )
++        assert out["label"] == "a b"
++        gap = out["image"].shape[1] - 160
++        assert 16 <= gap <= 80
++
++    def test_several_parts(self):
++        out = _aug(add_space=True)(_data("a", 100, [("b", 60), ("c", 60)]))
++        assert out["label"] == "a b c"
++
++    def test_gap_matches_light_background(self):
++        out = _aug(add_space=True, space_width_range=(30, 30))(
++            _data("a", 100, [("b", 60)])
++        )
++        gap = out["image"][:, 100:130]
++        assert gap.dtype == np.uint8
++        assert np.all(gap == 255)
++
++    def test_gap_matches_dark_background(self):
++        out = _aug(add_space=True, space_width_range=(30, 30))(
++            _data("a", 100, [("b", 60)], bg=10, fg=240)
++        )
++        gap = out["image"][:, 100:130]
++        assert np.all(gap == 10)
++
++    def test_length_limit_counts_space(self):
++        out = _aug(add_space=True, max_text_length=5)(_data("ab", 100, [("abc", 60)]))
++        assert out["label"] == "ab"
++
++    def test_gap_counts_in_ratio(self):
++        # 100 + 60 px fit 170 px, but not with a 16+ px gap
++        out = _aug(add_space=True, image_shape=(48, 170, 3))(
++            _data("a", 100, [("b", 60)])
++        )
++        assert out["label"] == "a"
++
++    def test_ratio_jitter_varies_length(self):
++        aug = _aug(max_ratio_jitter=True, image_shape=(48, 960, 3))
++        widths = {
++            aug(_data("a", 48, [("b", 48)] * 19))["image"].shape[1] for _ in range(30)
++        }
++        assert len(widths) > 3
++        assert max(widths) <= 960
++
++    def test_ext_aug_applied(self):
++        aug = _aug(
++            ext_aug=dict(
++                tia_prob=0,
++                crop_prob=0,
++                reverse_prob=1.0,
++                noise_prob=0,
++                jitter_prob=0,
++                blur_prob=0,
++                hsv_aug_prob=0,
++            )
++        )
++        out = aug(_data("a", 100, [("b", 60)]))
++        assert out["image"][0, 0, 0] == 255  # base image untouched
++        assert out["image"][0, 110, 0] == 0  # attached image inverted
++
++    def test_bad_space_range(self):
++        with pytest.raises(AssertionError, match="space_width_range"):
++            _aug(space_width_range=(80, 16))
++
++
++class TestTiaVerticalCap:
++    def test_long_line_keeps_shape(self):
++        img = _text_image(2000)
++        out = tia_distort(img, 4, max_vertical_shift=12)
++        assert out.shape == img.shape
++
++    def test_zero_cap_does_not_fail(self):
++        img = _text_image(2000)
++        assert tia_distort(img, 4, max_vertical_shift=0).shape == img.shape
++
++    def test_cap_bounds_vertical_shift(self, monkeypatch):
++        captured = {}
++        import ppocr.data.imaug.text_image_aug.augment as augment
++
++        class FakeWarp:
++            def __init__(self, src, src_pts, dst_pts, w, h):
++                captured["shift"] = np.array(dst_pts) - np.array(src_pts)
++                self.src = src
++
++            def generate(self):
++                return self.src
++
++        monkeypatch.setattr(augment, "WarpMLS", FakeWarp)
++        tia_distort(_text_image(2000), 4, max_vertical_shift=12)
++        assert np.abs(captured["shift"][:, 1]).max() <= 12
++        assert np.abs(captured["shift"][:, 0]).max() > 12  # horizontal untouched
++
++    def test_rec_aug_with_cap(self):
++        aug = RecAug(
++            tia_prob=1.0,
++            crop_prob=0,
++            reverse_prob=0,
++            noise_prob=0,
++            jitter_prob=0,
++            blur_prob=0,
++            hsv_aug_prob=0,
++            tia_max_vertical_ratio=0.25,
++        )
++        out = aug({"image": _text_image(2000)})
++        assert out["image"].shape == (48, 2000, 3)
++
++
++def _batch_data(label, w, ext, batch_w, batch_h=48):
++    data = _data(label, w, ext)
++    data["batch_shape"] = (batch_h, batch_w)
++    return data
++
++
++class TestRecConAugFitBatch:
++    def test_without_flag_ignores_batch_shape(self):
++        out = _aug()(_batch_data("a", 96, [("b", 480)], batch_w=96))
++        assert out["label"] == "ab"
++        assert out["image"].shape[1] == 576
++
++    def test_narrow_batch_blocks_wide_glue(self):
++        out = _aug(fit_batch_width=True)(_batch_data("a", 90, [("b", 480)], batch_w=96))
++        assert out["label"] == "a"
++        assert out["image"].shape[1] == 90
++
++    def test_wide_batch_allows_glue(self):
++        out = _aug(fit_batch_width=True)(
++            _batch_data("a", 96, [("b", 480)], batch_w=1440)
++        )
++        assert out["label"] == "ab"
++        assert out["image"].shape[1] <= 1440
++
++    def test_result_never_wider_than_batch(self):
++        random.seed(0)
++        aug = _aug(fit_batch_width=True, add_space=True, skip_unfit=True)
++        for batch_w in (96, 192, 480, 1440):
++            for _ in range(20):
++                ext = [("w", random.choice([40, 96, 300, 900])) for _ in range(10)]
++                out = aug(_batch_data("a", 60, ext, batch_w=batch_w))
++                assert out["image"].shape[1] <= batch_w
++
++    def test_ratio_scaled_by_batch_height(self):
++        # batch 32 x 320 -> w/h 10 -> 480 px at the aug height 48
++        out = _aug(fit_batch_width=True)(
++            _batch_data("a", 200, [("b", 200), ("c", 200)], batch_w=320, batch_h=32)
++        )
++        assert out["label"] == "ab"
++
++    def test_ctc_steps_limit(self):
++        # 400 px batch -> 50 CTC steps; 30 + 1 + 30 distinct-neighbour chars need 61
++        aug = _aug(fit_batch_width=True, ctc_stride=8, add_space=True)
++        out = aug(_batch_data("ab" * 15, 100, [("cd" * 15, 100)], batch_w=400))
++        assert out["label"] == "ab" * 15
++        out = aug(_batch_data("ab" * 10, 100, [("cd" * 10, 100)], batch_w=400))
++        assert out["label"] == "ab" * 10 + " " + "cd" * 10
++
++    def test_ctc_min_steps_counts_repeats(self):
++        assert RecConAug.ctc_min_steps("abc") == 3
++        assert RecConAug.ctc_min_steps("aab") == 4
++        assert RecConAug.ctc_min_steps("") == 0
++
++    def test_skip_unfit_tries_next(self):
++        ext = [("long", 900), ("b", 40), ("c", 40)]
++        stop = _aug(fit_batch_width=True)(_batch_data("a", 40, ext, batch_w=192))
++        assert stop["label"] == "a"
++        skip = _aug(fit_batch_width=True, skip_unfit=True)(
++            _batch_data("a", 40, ext, batch_w=192)
++        )
++        assert skip["label"] == "abc"
++
++    def test_skip_unfit_on_text_length(self):
++        out = _aug(max_text_length=4, skip_unfit=True)(
++            _data("ab", 40, [("abcdef", 40), ("cd", 40)])
++        )
++        assert out["label"] == "abcd"
++
++    def test_stats_logged(self, monkeypatch):
++        import ppocr.utils.logging as plog
++
++        messages = []
++
++        class FakeLogger:
++            def info(self, msg):
++                messages.append(msg)
++
++        monkeypatch.setattr(plog, "get_logger", lambda *a, **k: FakeLogger())
++        aug = _aug(log_every=3, fit_batch_width=True, skip_unfit=True)
++        for batch_w in (1440, 96, 1440):
++            aug(_batch_data("a", 40, [("b", 300)], batch_w=batch_w))
++        aug(_batch_data("a", 40, [("b", 300)], batch_w=1440))
++        assert len(messages) == 1
++        assert "66.7% of 3 samples" in messages[0]
++        assert "width 1" in messages[0]
++        assert aug.stats["calls"] == 1
++
++
++
++class FakeLazy:
++    """Lazy extra sample like SimpleDataSet.get_ext_data hands to RecConAug."""
++
++    def __init__(self, label, w, wh_ratio="image", readable=True):
++        self.label = label
++        self.w = w
++        self.wh_ratio = w / 48 if wh_ratio == "image" else wh_ratio
++        self.readable = readable
++        self.loads = 0
++
++    def load(self):
++        self.loads += 1
++        if not self.readable:
++            return None
++        return {"image": _text_image(self.w), "label": self.label}
++
++
++class TestRecConAugLazy:
++    def test_glues_lazy_like_eager(self):
++        lazy = _data("a", 100)
++        lazy["ext_data"] = [FakeLazy("b", 60)]
++        out = _aug()(lazy)
++        assert out["label"] == "ab"
++        assert out["image"].shape == (48, 160, 3)
++        assert "ext_data" not in out
++
++    def test_rejected_by_label_never_loaded(self):
++        too_long, too_many_steps = FakeLazy("x" * 60, 40), FakeLazy("aaaa", 40)
++        data = _batch_data("a", 40, [], batch_w=48)
++        data["ext_data"] = [too_long, too_many_steps]
++        aug = _aug(fit_batch_width=True, ctc_stride=8, skip_unfit=True)
++        out = aug(data)
++        assert out["label"] == "a"
++        assert too_long.loads == 0 and too_many_steps.loads == 0
++        assert aug.stats["reject_length"] == 1 and aug.stats["reject_ctc"] == 1
++
++    def test_too_wide_by_label_never_loaded(self):
++        wide, fits = FakeLazy("b", 900), FakeLazy("c", 40)
++        data = _batch_data("a", 40, [], batch_w=192)
++        data["ext_data"] = [wide, fits]
++        aug = _aug(fit_batch_width=True, skip_unfit=True)
++        out = aug(data)
++        assert out["label"] == "ac"
++        assert wide.loads == 0 and fits.loads == 1
++        assert aug.stats["reject_width"] == 1
++
++    def test_unknown_ratio_checked_on_image(self):
++        wide = FakeLazy("b", 900, wh_ratio=None)
++        data = _batch_data("a", 40, [], batch_w=192)
++        data["ext_data"] = [wide]
++        aug = _aug(fit_batch_width=True, skip_unfit=True)
++        assert aug(data)["label"] == "a"
++        assert wide.loads == 1 and aug.stats["reject_width"] == 1
++
++    def test_unreadable_is_skipped(self):
++        data = _data("a", 100)
++        data["ext_data"] = [FakeLazy("b", 60, readable=False), FakeLazy("c", 60)]
++        assert _aug(skip_unfit=True)(data)["label"] == "ac"
++
++    def test_prob_zero_loads_nothing(self):
++        ext = FakeLazy("b", 60)
++        data = _data("a", 100)
++        data["ext_data"] = [ext]
++        assert _aug(prob=0.0)(data)["label"] == "a"
++        assert ext.loads == 0
++
++
++class TestRotation:
++    @pytest.mark.parametrize(
++        "ratio,expected", [(1, 3.0), (3, 3.0), (30, 0.6), (29, 0.6144)]
++    )
++    def test_anchor_points(self, ratio, expected):
++        assert max_rotation_deg(ratio) == pytest.approx(expected, abs=1e-3)
++
++    def test_smooth_and_monotone(self):
++        ratios = np.linspace(1, 100, 5000)
++        limits = np.array([max_rotation_deg(r) for r in ratios])
++        assert np.all(np.diff(limits) <= 0)
++        # continuous at the first anchor and never steeper than 1 degree per w/h unit
++        assert max_rotation_deg(3 - 1e-9) == pytest.approx(max_rotation_deg(3 + 1e-9))
++        assert np.max(-np.diff(limits) / np.diff(ratios)) < 1.0
++
++    def test_custom_anchors(self):
++        assert max_rotation_deg(10, (2, 20), (4, 1)) == pytest.approx(
++            4 * (2 / 10) ** (np.log(4) / np.log(10))
++        )
++
++    def test_grows_height_only(self):
++        img = _text_image(1500)
++        out = rotate_text(img, 0.6)
++        expected_h = math.ceil(
++            48 * math.cos(math.radians(0.6)) + 1500 * math.sin(math.radians(0.6))
++        )
++        assert out.shape == (expected_h, 1500, 3)
++        assert rotate_text(img, 0.0).shape == img.shape
++
++    def test_tight_crop_nothing_cut(self):
++        img = np.full((30, 900, 3), 255, np.uint8)
++        for x in range(20, 880, 8):
++            img[:, x : x + 3] = 0  # letter strokes touch the top and bottom edges
++        for angle in (0.6, -0.6):
++            out = rotate_text(img, angle)
++            assert (out < 128).sum() >= 0.97 * (img < 128).sum()
++            # new margins are background, not smeared ink
++            assert (out[0, :, 0] > 128).mean() > 0.4
++
++    @pytest.mark.parametrize("width", [96, 480, 1440])
++    def test_rec_aug_angle_within_limit(self, width, monkeypatch):
++        import ppocr.data.imaug.rec_img_aug as rec_aug
++
++        angles = []
++        real = rec_aug.rotate_text
++        monkeypatch.setattr(
++            rec_aug,
++            "rotate_text",
++            lambda img, angle: angles.append(angle) or real(img, angle),
++        )
++        aug = RecAug(**NO_BDA, tia_prob=0, rotate_prob=1.0)
++        for _ in range(200):
++            out = aug({"image": _text_image(width)})
++            assert out["image"].shape[1:] == (width, 3)
++        limit = max_rotation_deg(width / 48)
++        assert max(abs(a) for a in angles) <= limit
++        assert max(abs(a) for a in angles) > 0.8 * limit  # the range is used
++
++    def test_disabled_by_default(self, monkeypatch):
++        import ppocr.data.imaug.rec_img_aug as rec_aug
++
++        monkeypatch.setattr(rec_aug, "rotate_text", lambda *a: pytest.fail("rotated"))
++        random.seed(5)
++        RecAug(**NO_BDA, tia_prob=0)({"image": _text_image(100)})
++        after_default = random.random()
++        random.seed(5)
++        RecAug(**NO_BDA, tia_prob=0, rotate_prob=0.0)({"image": _text_image(100)})
++        assert random.random() == after_default
++
++    @pytest.mark.parametrize(
++        "kwargs",
++        [
++            {"rotate_ratios": (30, 3)},
++            {"rotate_degs": (0.6, 3)},
++            {"rotate_degs": (3, 0)},
++        ],
++    )
++    def test_invalid_params(self, kwargs):
++        with pytest.raises(AssertionError, match="rotate_"):
++            RecAug(**kwargs)
++
++
++def _font_line(size, font="arial.ttf", bold=False):
++    from PIL import Image, ImageDraw, ImageFont
++
++    candidates = [
++        r"C:\Windows\Fonts\%s" % ("arialbd.ttf" if bold else font),
++        "/usr/share/fonts/truetype/dejavu/DejaVuSans%s.ttf" % ("-Bold" if bold else ""),
++    ]
++    path = next((p for p in candidates if os.path.exists(p)), None)
++    if path is None:
++        pytest.skip("no TrueType font")
++    f = ImageFont.truetype(path, size)
++    text = "Документ ГОСТ 1.13-85 тонкий"
++    im = Image.new("RGB", (int(f.getlength(text)) + 10, int(size * 1.4)), "white")
++    ImageDraw.Draw(im).text((5, 2), text, fill="black", font=f)
++    return np.array(im)[:, :, ::-1].copy()
++
++
++def _ink(img):
++    t, light = _ink_threshold(img)
++    return _ink_mask(img, t, light)
++
++
++class TestStroke:
++    def test_thicken_adds_ink(self):
++        img = _font_line(30)
++        out = change_stroke(img, thicken=True, alpha=0.6)
++        assert out.shape == img.shape and out.dtype == img.dtype
++        assert _ink(out).sum() > _ink(img).sum()
++
++    def test_thin_large_bold_text_keeps_strokes(self):
++        img = _font_line(30, bold=True)
++        out = change_stroke(img, thicken=False, alpha=0.6)
++        assert out is not img
++        t, light = _ink_threshold(img)
++        before, after = _ink_mask(img, t, light), _ink_mask(out, t, light)
++        assert 0.6 * before.sum() <= after.sum() < before.sum()
++        assert _n_components(after) <= _n_components(before)
++
++    def test_thin_small_text_left_alone(self):
++        img = _font_line(12)
++        assert change_stroke(img, thicken=False, alpha=0.6) is img
++
++    def test_one_pixel_strokes_never_thinned(self):
++        img = np.full((40, 200, 3), 255, np.uint8)
++        img[20, 10:190] = 0  # 1 px line
++        img[5:35, 100] = 0
++        assert change_stroke(img, thicken=False, alpha=1.0) is img
++
++    def test_thicken_that_glues_letters_is_undone(self):
++        img = np.full((30, 200, 3), 255, np.uint8)
++        for x in range(10, 190, 3):  # 2 px bars, 1 px gaps
++            img[5:25, x : x + 2] = 0
++        assert change_stroke(img, thicken=True, alpha=1.0) is img
++
++    def test_light_text_on_dark_background(self):
++        img = 255 - _font_line(30)
++        out = change_stroke(img, thicken=True, alpha=0.6)
++        assert (out > 128).sum() > (img > 128).sum()  # light strokes grew
++
++    def test_blank_image(self):
++        img = np.full((30, 100, 3), 200, np.uint8)
++        assert change_stroke(img, thicken=False, alpha=0.5) is img
++
++
++class TestScanArtifacts:
++    def test_downscale_keeps_shape(self):
++        img = _text_image(500)
++        out = downscale_upscale(img, 0.5)
++        assert out.shape == img.shape and out.dtype == img.dtype
++
++    def test_jpeg_keeps_shape_and_changes_pixels(self):
++        img = _font_line(20)
++        out = jpeg_compress(img, 20)
++        assert out.shape == img.shape and out.dtype == np.uint8
++        assert np.abs(out.astype(int) - img).mean() > 0
++
++    def test_downscale_min_height(self, monkeypatch):
++        import ppocr.data.imaug.rec_img_aug as rec_aug
++
++        scales = []
++        real = rec_aug.downscale_upscale
++        monkeypatch.setattr(
++            rec_aug,
++            "downscale_upscale",
++            lambda img, s: scales.append(s) or real(img, s),
++        )
++        aug = RecAug(**NO_BDA, tia_prob=0, downscale_prob=1.0)
++        for _ in range(100):
++            aug({"image": _text_image(300, h=28)})
++        assert min(scales) * 28 >= 14 - 1e-6
++        aug({"image": _text_image(300, h=12)})  # too small to shrink
++        assert len(scales) == 100
++
++    def test_jpeg_quality_range(self, monkeypatch):
++        import ppocr.data.imaug.rec_img_aug as rec_aug
++
++        qualities = []
++        monkeypatch.setattr(
++            rec_aug, "jpeg_compress", lambda img, q: qualities.append(q) or img
++        )
++        aug = RecAug(**NO_BDA, tia_prob=0, jpeg_prob=1.0, jpeg_quality=(30, 40))
++        for _ in range(100):
++            aug({"image": _text_image(100)})
++        assert min(qualities) >= 30 and max(qualities) <= 40
++
++    def test_all_new_options_keep_shape(self):
++        aug = RecAug(
++            **NO_BDA,
++            tia_prob=0,
++            rotate_prob=1.0,
++            downscale_prob=1.0,
++            jpeg_prob=1.0,
++            stroke_prob=1.0,
++        )
++        img = _font_line(30)
++        for _ in range(20):
++            out = aug({"image": img.copy()})["image"]
++            assert out.shape[1:] == img.shape[1:] and out.shape[0] >= img.shape[0]
++
++    def test_defaults_draw_no_random_numbers(self):
++        random.seed(3)
++        RecAug(**NO_BDA, tia_prob=0)({"image": _text_image(100)})
++        expected = random.random()
++        random.seed(3)
++        RecAug(**NO_BDA, tia_prob=0, downscale_prob=0, jpeg_prob=0, stroke_prob=0)(
++            {"image": _text_image(100)}
++        )
++        assert random.random() == expected
++
++    @pytest.mark.parametrize(
++        "kwargs",
++        [
++            {"downscale_range": (0, 0.5)},
++            {"jpeg_quality": (80, 20)},
++            {"stroke_alpha": (0.5, 1.5)},
++            {"stroke_thin_share": 2},
++        ],
++    )
++    def test_invalid(self, kwargs):
++        with pytest.raises(AssertionError):
++            RecAug(**kwargs)
++
++
++class TestEdgeLines:
++    @pytest.mark.parametrize("side", ["top", "bottom", "left", "right"])
++    def test_line_goes_into_new_margin_and_keeps_text(self, side):
++        img = _font_line(30)
++        h, w = img.shape[:2]
++        for _ in range(20):
++            out = add_edge_lines(img, [side], thickness=(2, 2), darkness=(1.0, 1.0))
++            vertical = side in ("left", "right")
++            grown = out.shape[1] - w if vertical else out.shape[0] - h
++            assert grown >= 2 and out.shape[1 - vertical] == img.shape[1 - vertical]
++            y0 = grown if side == "top" else 0
++            x0 = grown if side == "left" else 0
++            # the original pixels are untouched: no line over letters
++            assert np.array_equal(out[y0 : y0 + h, x0 : x0 + w], img)
++            strip = np.delete(out, np.s_[y0 : y0 + h] if not vertical else np.s_[x0 : x0 + w], axis=int(vertical))
++            assert strip.min() < 100  # a dark line was drawn in the margin
++
++    def test_gap_scales_with_height_and_line_is_lighter_than_ink_at_low_darkness(self):
++        img = _font_line(40)
++        out = add_edge_lines(img, ["top"], gap_ratio=(0.5, 0.5), thickness=(1, 1), darkness=(0.3, 0.3))
++        assert out.shape[0] - img.shape[0] >= int(0.5 * img.shape[0]) + 1
++        top = out[: out.shape[0] - img.shape[0]]
++        assert 120 < top.min() < 255
++
++    def test_dark_background_gets_light_line(self):
++        img = 255 - _font_line(30)
++        out = add_edge_lines(img, ["bottom"], thickness=(2, 2), darkness=(1.0, 1.0))
++        assert out[img.shape[0] :].max() > 200
++
++    def test_grayscale_image(self):
++        img = _font_line(30)[:, :, 0].copy()
++        out = add_edge_lines(img, ["top", "left"])
++        assert out.ndim == 2 and out.shape[0] > img.shape[0] and out.shape[1] > img.shape[1]
++
++    def test_pick_sides_one_or_two_distinct(self):
++        random.seed(5)
++        seen = set()
++        for _ in range(200):
++            sides = pick_edge_sides()
++            assert 1 <= len(sides) <= 2 and len(set(sides)) == len(sides)
++            seen.update(sides)
++        assert seen == {"top", "bottom", "left", "right"}
++
++    def test_rec_aug_option(self):
++        aug = RecAug(**NO_BDA, tia_prob=0, edge_lines_prob=1.0)
++        img = _font_line(30)
++        out = aug({"image": img.copy()})["image"]
++        assert out.shape[0] > img.shape[0] or out.shape[1] > img.shape[1]
++
++    def test_off_by_default_draws_no_random_numbers(self):
++        random.seed(3)
++        RecAug(**NO_BDA, tia_prob=0)({"image": _text_image(100)})
++        expected = random.random()
++        random.seed(3)
++        RecAug(**NO_BDA, tia_prob=0, edge_lines_prob=0)({"image": _text_image(100)})
++        assert random.random() == expected
++
++    @pytest.mark.parametrize(
++        "kwargs", [{"edge_lines_gap": (0.2, 0.1)}, {"edge_lines_thickness": (0, 2)}]
++    )
++    def test_invalid(self, kwargs):
++        with pytest.raises(AssertionError):
++            RecAug(**kwargs)
+diff --git a/tests/ppocr/test_rec_metric_buckets.py b/tests/ppocr/test_rec_metric_buckets.py
+new file mode 100644
+index 0000000..1dcffdf
+--- /dev/null
++++ b/tests/ppocr/test_rec_metric_buckets.py
+@@ -0,0 +1,103 @@
++# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import pytest
++
++from ppocr.metrics.rec_metric import (
++    RecMetric,
++    length_bucket_index,
++    length_bucket_names,
++)
++
++
++def _batch(pairs):
++    """[(pred, target), ...] -> (preds, labels) as produced by the post-process."""
++    return [(p, 1.0) for p, _ in pairs], [(t, None) for _, t in pairs]
++
++
++@pytest.fixture
++def pairs():
++    return [
++        ("a" * 5, "a" * 5),  # 0-15, correct
++        ("b" * 30, "b" * 30),  # 16-40, correct
++        ("c" * 49, "c" * 50),  # 41-60, wrong (1 char missing)
++        ("d" * 80, "d" * 80),  # 61+, correct
++        ("x" * 70, "e" * 80),  # 61+, wrong
++    ]
++
++
++class TestBucketHelpers:
++    def test_names(self):
++        assert length_bucket_names([15, 40, 60]) == [
++            "0_15",
++            "16_40",
++            "41_60",
++            "61_inf",
++        ]
++
++    @pytest.mark.parametrize(
++        "length,expected", [(0, 0), (15, 0), (16, 1), (40, 1), (60, 2), (61, 3)]
++    )
++    def test_upper_bound_inclusive(self, length, expected):
++        assert length_bucket_index(length, [15, 40, 60]) == expected
++
++    @pytest.mark.parametrize("bad", [[], [40, 15], [15, 15]])
++    def test_invalid(self, bad):
++        with pytest.raises(AssertionError, match="length_buckets"):
++            length_bucket_names(bad)
++
++
++class TestRecMetricBuckets:
++    def test_default_metric_unchanged(self, pairs):
++        metric = RecMetric(ignore_space=False)
++        metric(_batch(pairs))
++        result = metric.get_metric()
++        assert set(result) == {"acc", "norm_edit_dis"}
++        assert result["acc"] == pytest.approx(3 / 5, abs=1e-4)
++
++    def test_bucket_values(self, pairs):
++        metric = RecMetric(ignore_space=False, length_buckets=[15, 40, 60])
++        metric(_batch(pairs[:2]))
++        metric(_batch(pairs[2:]))
++        result = metric.get_metric()
++        assert result["acc"] == pytest.approx(3 / 5, abs=1e-4)
++        assert result["acc_len_0_15"] == 1.0
++        assert result["acc_len_16_40"] == 1.0
++        assert result["acc_len_41_60"] == 0.0
++        assert result["acc_len_61_inf"] == 0.5
++        assert result["n_len_61_inf"] == 2.0
++        assert result["ned_len_41_60"] == pytest.approx(1 - 1 / 50)
++        assert result["ned_len_61_inf"] == pytest.approx(0.5)
++        assert all(isinstance(v, float) for v in result.values())
++
++    def test_empty_buckets_hidden(self, pairs):
++        metric = RecMetric(ignore_space=False, length_buckets=[15, 40, 60])
++        metric(_batch(pairs[:1]))
++        keys = {k for k in metric.get_metric() if "_len_" in k}
++        assert keys == {"acc_len_0_15", "ned_len_0_15", "n_len_0_15"}
++
++    def test_get_metric_resets_buckets(self, pairs):
++        metric = RecMetric(ignore_space=False, length_buckets=[15, 40, 60])
++        metric(_batch(pairs))
++        metric.get_metric()
++        metric(_batch(pairs[:1]))
++        result = metric.get_metric()
++        assert result["n_len_0_15"] == 1.0
++        assert "n_len_61_inf" not in result
++
++    def test_length_counted_after_ignore_space(self):
++        metric = RecMetric(ignore_space=True, length_buckets=[15])
++        metric(_batch([("a b c d e f g h", "a b c d e f g h i")]))
++        # 17 chars with spaces, 9 without -> first bucket
++        assert "n_len_0_15" in metric.get_metric()
+diff --git a/tests/ppocr/test_rec_seq_pool.py b/tests/ppocr/test_rec_seq_pool.py
+new file mode 100644
+index 0000000..38524d8
+--- /dev/null
++++ b/tests/ppocr/test_rec_seq_pool.py
+@@ -0,0 +1,108 @@
++# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import numpy as np
++import paddle
++import pytest
++
++from ppocr.modeling.backbones.rec_hgnet import PPHGNet_small
++from ppocr.modeling.backbones.rec_lcnetv3 import PPLCNetV3
++from ppocr.modeling.backbones.rec_lcnetv4 import PPLCNetV4
++from ppocr.modeling.backbones.rec_pphgnetv2 import PPHGNetV2_B4
++from ppocr.modeling.backbones.rec_seq_pool import rec_seq_pool
++
++np.random.seed(42)
++
++
++def _feat(h, w, c=8):
++    return paddle.to_tensor(np.random.rand(1, c, h, w).astype("float32"))
++
++
++class TestRecSeqPool:
++    def test_train_default_is_fixed_40(self):
++        assert rec_seq_pool(_feat(3, 240), 40, training=True).shape == [1, 8, 1, 40]
++
++    def test_train_proportional_matches_inference(self):
++        assert rec_seq_pool(_feat(3, 240), -1, training=True).shape == [1, 8, 1, 120]
++
++    @pytest.mark.parametrize("h", [2, 3, 4])
++    def test_train_proportional_any_height(self, h):
++        assert rec_seq_pool(_feat(h, 160), -1, training=True).shape == [1, 8, 1, 80]
++
++    def test_train_proportional_narrow_input(self):
++        assert rec_seq_pool(_feat(3, 1), -1, training=True).shape == [1, 8, 1, 1]
++
++    def test_eval_halves_width(self):
++        assert rec_seq_pool(_feat(3, 240), 40, training=False).shape == [1, 8, 1, 120]
++
++    def test_eval_height_check(self):
++        with pytest.raises(AssertionError, match="Feature height"):
++            rec_seq_pool(_feat(2, 240), -1, training=False, check_height=True)
++
++
++def _seq_len(model, h=48, w=960, training=True):
++    model.train() if training else model.eval()
++    x = paddle.to_tensor(np.random.rand(1, 3, h, w).astype("float32"))
++    with paddle.no_grad():
++        out = model(x)
++    assert out.shape[2] == 1
++    return out.shape[3]
++
++
++BACKBONES = [
++    pytest.param(lambda **kw: PPLCNetV4(model_size="small", **kw), id="v4_small"),
++    pytest.param(lambda **kw: PPLCNetV4(model_size="tiny", **kw), id="v4_tiny"),
++    pytest.param(lambda **kw: PPLCNetV3(scale=0.95, **kw), id="v3"),
++    pytest.param(
++        lambda **kw: PPHGNetV2_B4(text_rec=True, **kw),
++        id="hgnetv2_b4",
++        marks=pytest.mark.resource_intensive,
++    ),
++    pytest.param(
++        lambda **kw: PPHGNet_small(**kw),
++        id="hgnet_small",
++        marks=pytest.mark.resource_intensive,
++    ),
++]
++
++
++@pytest.mark.parametrize("make", BACKBONES)
++class TestBackboneTrainSeqLen:
++    def test_default_train_is_40(self, make):
++        assert _seq_len(make(), training=True) == 40
++
++    def test_proportional_train(self, make):
++        assert _seq_len(make(train_seq_len=-1), training=True) == 120
++
++    def test_eval_unchanged(self, make):
++        assert _seq_len(make(), training=False) == 120
++        assert _seq_len(make(train_seq_len=-1), training=False) == 120
++
++    @pytest.mark.parametrize("h", [32, 64])
++    def test_proportional_other_heights(self, make, h):
++        assert _seq_len(make(train_seq_len=-1), h=h, w=640, training=True) == 80
++
++    @pytest.mark.parametrize("bad", [0, -2])
++    def test_invalid_train_seq_len(self, make, bad):
++        with pytest.raises(AssertionError, match="train_seq_len"):
++            make(train_seq_len=bad)
++
++
++def test_repsvtr_rejects_unknown_kwargs():
++    from ppocr.modeling.backbones.rec_repvit import RepSVTR
++
++    with pytest.raises(TypeError):
++        RepSVTR(se_gat="none")
++    with pytest.raises(AssertionError, match="se gate"):
++        RepSVTR(se_gate="relu")
+diff --git a/tests/ppocr/test_resume_position.py b/tests/ppocr/test_resume_position.py
+new file mode 100644
+index 0000000..bcc9a3c
+--- /dev/null
++++ b/tests/ppocr/test_resume_position.py
+@@ -0,0 +1,20 @@
++"""Where training resumes from a checkpoint: next epoch after an end-of-epoch save,
++the same epoch (skipping the batches already trained) after a mid-epoch save."""
++
++from ppocr.utils.save_load import resume_position
++
++
++def test_end_of_epoch_checkpoint_resumes_at_next_epoch():
++    assert resume_position({"epoch": 4, "global_step": 900}) == (5, 0)
++
++
++def test_mid_epoch_checkpoint_resumes_same_epoch_and_skips_trained_batches():
++    assert resume_position({"epoch": 4, "global_step": 950, "step_in_epoch": 50}) == (4, 50)
++
++
++def test_zero_steps_in_epoch_is_end_of_epoch():
++    assert resume_position({"epoch": 4, "step_in_epoch": 0}) == (5, 0)
++
++
++def test_no_epoch_means_start_from_scratch():
++    assert resume_position({}) == (None, 0)
+diff --git a/tests/ppocr/test_warp_mls.py b/tests/ppocr/test_warp_mls.py
+new file mode 100644
+index 0000000..d1ae91d
+--- /dev/null
++++ b/tests/ppocr/test_warp_mls.py
+@@ -0,0 +1,239 @@
++"""The vectorised WarpMLS (TIA distort / stretch / perspective) must match the original loop version."""
++
++import cv2
++import numpy as np
++import pytest
++
++from ppocr.data.imaug.text_image_aug import augment
++from ppocr.data.imaug.text_image_aug.warp_mls import WarpMLS
++
++
++class LoopWarpMLS:
++    """The original implementation (PaddleOCR 3.7, from RubanSeven/Text-Image-Augmentation-python), kept as reference.
++
++    FLOAT is float32 as in the original; Loop64 below is the same loop in float64 -- the exact
++    reference for the displacement field (the float32 loop is off by up to ~0.5 px at 4000 px).
++    """
++
++    FLOAT = np.float32
++
++    def __init__(self, src, src_pts, dst_pts, dst_w, dst_h, trans_ratio=1.0):
++        self.src = src
++        self.src_pts = src_pts
++        self.dst_pts = dst_pts
++        self.pt_count = len(self.dst_pts)
++        self.dst_w = dst_w
++        self.dst_h = dst_h
++        self.trans_ratio = trans_ratio
++        self.grid_size = 100
++        self.rdx = np.zeros((self.dst_h, self.dst_w))
++        self.rdy = np.zeros((self.dst_h, self.dst_w))
++
++    @staticmethod
++    def _bilinear_interp(x, y, v11, v12, v21, v22):
++        return (v11 * (1 - y) + v12 * y) * (1 - x) + (v21 * (1 - y) + v22 * y) * x
++
++    def generate(self):
++        self.calc_delta()
++        return self.gen_img()
++
++    def calc_delta(self):
++        w = np.zeros(self.pt_count, dtype=self.FLOAT)
++        if self.pt_count < 2:
++            return
++        i = 0
++        while 1:
++            if self.dst_w <= i < self.dst_w + self.grid_size - 1:
++                i = self.dst_w - 1
++            elif i >= self.dst_w:
++                break
++            j = 0
++            while 1:
++                if self.dst_h <= j < self.dst_h + self.grid_size - 1:
++                    j = self.dst_h - 1
++                elif j >= self.dst_h:
++                    break
++                sw = 0
++                swp = np.zeros(2, dtype=self.FLOAT)
++                swq = np.zeros(2, dtype=self.FLOAT)
++                new_pt = np.zeros(2, dtype=self.FLOAT)
++                cur_pt = np.array([i, j], dtype=self.FLOAT)
++                k = 0
++                for k in range(self.pt_count):
++                    if i == self.dst_pts[k][0] and j == self.dst_pts[k][1]:
++                        break
++                    w[k] = 1.0 / (
++                        (i - self.dst_pts[k][0]) * (i - self.dst_pts[k][0])
++                        + (j - self.dst_pts[k][1]) * (j - self.dst_pts[k][1])
++                    )
++                    sw += w[k]
++                    swp = swp + w[k] * np.array(self.dst_pts[k])
++                    swq = swq + w[k] * np.array(self.src_pts[k])
++                if k == self.pt_count - 1:
++                    pstar = 1 / sw * swp
++                    qstar = 1 / sw * swq
++                    miu_s = 0
++                    for k in range(self.pt_count):
++                        if i == self.dst_pts[k][0] and j == self.dst_pts[k][1]:
++                            continue
++                        pt_i = self.dst_pts[k] - pstar
++                        miu_s += w[k] * np.sum(pt_i * pt_i)
++                    cur_pt -= pstar
++                    cur_pt_j = np.array([-cur_pt[1], cur_pt[0]])
++                    for k in range(self.pt_count):
++                        if i == self.dst_pts[k][0] and j == self.dst_pts[k][1]:
++                            continue
++                        pt_i = self.dst_pts[k] - pstar
++                        pt_j = np.array([-pt_i[1], pt_i[0]])
++                        tmp_pt = np.zeros(2, dtype=self.FLOAT)
++                        tmp_pt[0] = (
++                            np.sum(pt_i * cur_pt) * self.src_pts[k][0]
++                            - np.sum(pt_j * cur_pt) * self.src_pts[k][1]
++                        )
++                        tmp_pt[1] = (
++                            -np.sum(pt_i * cur_pt_j) * self.src_pts[k][0]
++                            + np.sum(pt_j * cur_pt_j) * self.src_pts[k][1]
++                        )
++                        tmp_pt *= w[k] / miu_s
++                        new_pt += tmp_pt
++                    new_pt += qstar
++                else:
++                    new_pt = self.src_pts[k]
++                self.rdx[j, i] = new_pt[0] - i
++                self.rdy[j, i] = new_pt[1] - j
++                j += self.grid_size
++            i += self.grid_size
++
++    def gen_img(self):
++        src_h, src_w = self.src.shape[:2]
++        dst = np.zeros_like(self.src, dtype=np.float32)
++        for i in np.arange(0, self.dst_h, self.grid_size):
++            for j in np.arange(0, self.dst_w, self.grid_size):
++                ni = i + self.grid_size
++                nj = j + self.grid_size
++                w = h = self.grid_size
++                if ni >= self.dst_h:
++                    ni = self.dst_h - 1
++                    h = ni - i + 1
++                if nj >= self.dst_w:
++                    nj = self.dst_w - 1
++                    w = nj - j + 1
++                di = np.reshape(np.arange(h), (-1, 1))
++                dj = np.reshape(np.arange(w), (1, -1))
++                delta_x = self._bilinear_interp(
++                    di / h,
++                    dj / w,
++                    self.rdx[i, j],
++                    self.rdx[i, nj],
++                    self.rdx[ni, j],
++                    self.rdx[ni, nj],
++                )
++                delta_y = self._bilinear_interp(
++                    di / h,
++                    dj / w,
++                    self.rdy[i, j],
++                    self.rdy[i, nj],
++                    self.rdy[ni, j],
++                    self.rdy[ni, nj],
++                )
++                nx = np.clip(j + dj + delta_x * self.trans_ratio, 0, src_w - 1)
++                ny = np.clip(i + di + delta_y * self.trans_ratio, 0, src_h - 1)
++                nxi = np.array(np.floor(nx), dtype=np.int32)
++                nyi = np.array(np.floor(ny), dtype=np.int32)
++                nxi1 = np.array(np.ceil(nx), dtype=np.int32)
++                nyi1 = np.array(np.ceil(ny), dtype=np.int32)
++                if len(self.src.shape) == 3:
++                    x = np.tile(np.expand_dims(ny - nyi, axis=-1), (1, 1, 3))
++                    y = np.tile(np.expand_dims(nx - nxi, axis=-1), (1, 1, 3))
++                else:
++                    x = ny - nyi
++                    y = nx - nxi
++                dst[i : i + h, j : j + w] = self._bilinear_interp(
++                    x,
++                    y,
++                    self.src[nyi, nxi],
++                    self.src[nyi, nxi1],
++                    self.src[nyi1, nxi],
++                    self.src[nyi1, nxi1],
++                )
++        dst = np.clip(dst, 0, 255)
++        return np.array(dst, dtype=np.uint8)
++
++
++# The loop version keeps weights and partial sums in float32; with coordinates up to ~1600 its
++# node displacements are off by up to a few hundredths of a pixel (the float64 vectorised
++# version is the accurate one). Hence the tolerance on the field and smooth test images:
++# on text-like images such a shift moves a pixel by a level or two at most.
++FIELD_ATOL_PX = 0.05
++
++
++class Loop64(LoopWarpMLS):
++    FLOAT = np.float64
++
++
++def _image(h, w, channels, seed):
++    """Blurred noise: text crops change smoothly from pixel to pixel, unlike raw noise."""
++    rng = np.random.RandomState(seed)
++    shape = (h, w, channels) if channels == 3 else (h, w)
++    noise = rng.randint(0, 256, size=shape).astype(np.uint8)
++    return cv2.GaussianBlur(noise, (5, 5), 1.5)
++
++
++def _assert_same_image(new, old):
++    """Sampling is cv2.remap now: it rounds to the nearest level where the loop version
++    truncated (which darkened images by half a level on average) and quantises the sub-pixel
++    position to 1/32 px -- about half of the values move by one level, none by more than two.
++    """
++    assert new.shape == old.shape and new.dtype == old.dtype
++    diff = np.abs(new.astype(np.int16) - old.astype(np.int16))
++    assert diff.max() <= 2
++    assert diff.mean() < 0.75
++
++
++@pytest.mark.parametrize(
++    "h,w",
++    [(16, 30), (48, 100), (48, 101), (32, 250), (64, 1600), (150, 333), (44, 4000)],
++)
++def test_displacement_field_matches_loop_version(h, w):
++    rng = np.random.RandomState(h * 7 + w)
++    # corner points coincide with grid nodes -- the special case of the original loop
++    dst = [[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]] + rng.randint(
++        0, max(w, h), size=(6, 2)
++    ).tolist()
++    src = (np.array(dst) + rng.randint(-5, 6, size=(len(dst), 2))).tolist()
++    img = _image(h, w, 3, 0)
++    old, new = LoopWarpMLS(img, src, dst, w, h), WarpMLS(img, src, dst, w, h)
++    old.calc_delta()
++    new.calc_delta()
++    exact = Loop64(img, src, dst, w, h)
++    exact.calc_delta()
++    np.testing.assert_allclose(new.rdx, exact.rdx, atol=1e-6)
++    np.testing.assert_allclose(new.rdy, exact.rdy, atol=1e-6)
++    # the float32 loop drifts with the coordinate size; keep its error bounded where it is used
++    if w <= 1600:
++        np.testing.assert_allclose(new.rdx, old.rdx, atol=FIELD_ATOL_PX)
++        np.testing.assert_allclose(new.rdy, old.rdy, atol=FIELD_ATOL_PX)
++
++
++@pytest.mark.parametrize(
++    "func", [augment.tia_distort, augment.tia_stretch, augment.tia_perspective]
++)
++@pytest.mark.parametrize(
++    "h,w,channels",
++    [(32, 120, 3), (48, 960, 3), (48, 97, 1), (64, 1600, 3), (20, 40, 3)],
++)
++def test_tia_output_matches_loop_version(monkeypatch, func, h, w, channels):
++    img = _image(h, w, channels, h + w)
++    args = (img, 4) if func is not augment.tia_perspective else (img,)
++    outputs = []
++    for impl in (LoopWarpMLS, WarpMLS):
++        monkeypatch.setattr(augment, "WarpMLS", impl)
++        np.random.seed(123)
++        outputs.append(func(*args))
++    _assert_same_image(outputs[1], outputs[0])
++
++
++def test_fewer_than_two_points_leaves_image_unwarped():
++    img = _image(20, 40, 3, 1)
++    out = WarpMLS(img, [[3, 3]], [[3, 3]], 40, 20).generate()
++    _assert_same_image(out, LoopWarpMLS(img, [[3, 3]], [[3, 3]], 40, 20).generate())
+diff --git a/tools/program.py b/tools/program.py
+index 5db1ddd..7924234 100755
+--- a/tools/program.py
++++ b/tools/program.py
+@@ -20,6 +20,7 @@ import os
+ import gc
+ import sys
+ import platform
++import signal
+ import yaml
+ import time
+ import datetime
+@@ -197,6 +198,51 @@ def to_float32(preds):
+     return preds
+ 
+ 
++class StopSignal(object):
++    """SIGTERM / SIGINT ask the train loop to stop cleanly (Global.save_on_signal).
++
++    The handler only sets a flag: the step in progress finishes, "latest" is saved
++    and train() returns. paddle.distributed.launch stops the workers with SIGTERM to
++    the whole process group (the DataLoader workers die too) and kills them after
++    30 s, which is enough for the save.
++    """
++
++    def __init__(self):
++        self.requested = False
++        self.signum = None
++
++    def install(self):
++        signums = [signal.SIGTERM, signal.SIGINT]
++        if hasattr(signal, "SIGBREAK"):  # Windows: Ctrl+Break (SIGTERM cannot be caught)
++            signums.append(signal.SIGBREAK)
++        for signum in signums:
++            signal.signal(signum, self._handle)
++        return self
++
++    def _handle(self, signum, frame):
++        self.requested = True
++        self.signum = signum
++        if hasattr(signal, "SIGCHLD"):
++            # the DataLoader workers are stopped with us: paddle's SIGCHLD handler
++            # would raise "worker exited" in this thread, maybe during the save
++            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
++
++
++def batches_until_stopped(loader, stop_signal):
++    """Batches of loader until a stop is requested (errors after the request end it)."""
++    it = iter(loader)
++    while not stop_signal.requested:
++        try:
++            batch = next(it)
++        except StopIteration:
++            return
++        except Exception:
++            if stop_signal.requested:  # the workers were stopped with us
++                return
++            raise
++        yield batch
++
++
+ def train(
+     config,
+     train_dataloader,
+@@ -255,6 +301,12 @@ def train(
+             )
+         )
+     save_epoch_step = config["Global"]["save_epoch_step"]
++    # also save "latest" every N training steps (0: only at the end of an epoch); such a
++    # checkpoint resumes inside its epoch, skipping the batches already trained
++    save_batch_step = config["Global"].get("save_batch_step", 0) or 0
++    stop_signal = (
++        StopSignal().install() if config["Global"].get("save_on_signal") else None
++    )
+     save_model_dir = config["Global"]["save_model_dir"]
+     if not os.path.exists(save_model_dir):
+         os.makedirs(save_model_dir)
+@@ -303,6 +355,7 @@ def train(
+     start_epoch = (
+         best_model_dict["start_epoch"] if "start_epoch" in best_model_dict else 1
+     )
++    resume_skip = best_model_dict.pop("skip_batches", 0)
+ 
+     total_samples = 0
+     train_reader_cost = 0.0
+@@ -316,6 +369,47 @@ def train(
+         else len(train_dataloader)
+     )
+ 
++    def save_latest(epoch, step_in_epoch=None):
++        """Save the "latest" checkpoint; step_in_epoch marks a save inside the epoch."""
++        prefix = "latest"
++        # Apply EMA weights for save
++        _ema_train_state_latest = None
++        if ema is not None:
++            _ema_train_state_latest = copy.deepcopy(model.state_dict())
++            model.set_state_dict(ema.apply())
++        if uniform_output_enabled and step_in_epoch is None:
++            export(config, model, os.path.join(save_model_dir, prefix, "inference"))
++            gc.collect()
++            model_info = {"epoch": epoch, "metric": best_model_dict}
++        else:
++            model_info = None
++        save_model(
++            model,
++            optimizer,
++            (
++                os.path.join(save_model_dir, prefix)
++                if uniform_output_enabled
++                else save_model_dir
++            ),
++            logger,
++            config,
++            is_best=False,
++            prefix=prefix,
++            ema=ema,
++            train_state=_ema_train_state_latest,
++            save_model_info=model_info,
++            best_model_dict=best_model_dict,
++            epoch=epoch,
++            global_step=global_step,
++            **({"step_in_epoch": step_in_epoch} if step_in_epoch else {}),
++        )
++        # Restore training weights
++        if _ema_train_state_latest is not None:
++            model.set_state_dict(_ema_train_state_latest)
++
++        if log_writer is not None:
++            log_writer.log_model(is_best=False, prefix="latest")
++
+     for epoch in range(start_epoch, epoch_num + 1):
+         if train_dataloader.dataset.need_reset:
+             # Update index mapping + shared epoch (no disk I/O, no worker restart)
+@@ -330,7 +424,30 @@ def train(
+             if hasattr(train_dataloader.batch_sampler, "set_epoch"):
+                 train_dataloader.batch_sampler.set_epoch(0)
+ 
+-        for idx, batch in enumerate(train_dataloader):
++        skip = resume_skip if epoch == start_epoch else 0
++        loop_skip = 0  # samplers without skip_batches: skip in the loop (loads the data)
++        if skip:
++            if hasattr(train_dataloader.batch_sampler, "skip_batches"):
++                train_dataloader.batch_sampler.skip_batches = skip
++            else:
++                loop_skip = skip
++            logger.info(
++                "resume inside epoch {}: skipping the {} batches already trained".format(
++                    epoch, skip
++                )
++            )
++        step_offset = skip - loop_skip  # batches the sampler dropped before idx 0
++        trained_in_epoch = step_offset
++        batches = (
++            train_dataloader
++            if stop_signal is None
++            else batches_until_stopped(train_dataloader, stop_signal)
++        )
++
++        for idx, batch in enumerate(batches):
++            if idx < loop_skip:
++                reader_start = time.time()
++                continue
+             model.train()
+             profiler.add_profiler_step(profiler_options)
+             train_reader_cost += time.time() - reader_start
+@@ -451,6 +568,7 @@ def train(
+             train_batch_cost += train_batch_time
+             eta_meter.update(train_batch_time)
+             global_step += 1
++            trained_in_epoch = step_offset + idx + 1
+             total_samples += len(images)
+ 
+             if not isinstance(lr_scheduler, float):
+@@ -459,6 +577,13 @@ def train(
+             if wd_scheduler is not None:
+                 wd_scheduler.step()
+ 
++            if (
++                save_batch_step
++                and global_step % save_batch_step == 0
++                and dist.get_rank() == 0
++            ):
++                save_latest(epoch, step_in_epoch=step_offset + idx + 1)
++
+             # logger and visualdl
+             stats = {
+                 k: float(v) if v.shape == [] else v.numpy().mean()
+@@ -515,6 +640,7 @@ def train(
+                 global_step > start_eval_step
+                 and (global_step - start_eval_step) % eval_batch_step == 0
+                 and dist.get_rank() == 0
++                and not (stop_signal is not None and stop_signal.requested)
+             ):
+                 if model_average:
+                     Model_Average = paddle.incubate.ModelAverage(
+@@ -613,44 +739,24 @@ def train(
+                     model.set_state_dict(_ema_train_state)
+ 
+             reader_start = time.time()
++            if stop_signal is not None and stop_signal.requested:
++                break
++        if stop_signal is not None and stop_signal.requested:
++            if dist.get_rank() == 0:
++                if trained_in_epoch:
++                    save_latest(epoch, step_in_epoch=trained_in_epoch)
++                else:  # nothing of this epoch trained yet: the previous one is complete
++                    save_latest(epoch - 1)
++                logger.info(
++                    "stopped by signal {} at global step {}: saved latest".format(
++                        stop_signal.signum, global_step
++                    )
++                )
++            if dist.get_rank() == 0 and log_writer is not None:
++                log_writer.close()
++            return
+         if dist.get_rank() == 0:
+-            prefix = "latest"
+-            # Apply EMA weights for save
+-            _ema_train_state_latest = None
+-            if ema is not None:
+-                _ema_train_state_latest = copy.deepcopy(model.state_dict())
+-                model.set_state_dict(ema.apply())
+-            if uniform_output_enabled:
+-                export(config, model, os.path.join(save_model_dir, prefix, "inference"))
+-                gc.collect()
+-                model_info = {"epoch": epoch, "metric": best_model_dict}
+-            else:
+-                model_info = None
+-            save_model(
+-                model,
+-                optimizer,
+-                (
+-                    os.path.join(save_model_dir, prefix)
+-                    if uniform_output_enabled
+-                    else save_model_dir
+-                ),
+-                logger,
+-                config,
+-                is_best=False,
+-                prefix=prefix,
+-                ema=ema,
+-                train_state=_ema_train_state_latest,
+-                save_model_info=model_info,
+-                best_model_dict=best_model_dict,
+-                epoch=epoch,
+-                global_step=global_step,
+-            )
+-            # Restore training weights
+-            if _ema_train_state_latest is not None:
+-                model.set_state_dict(_ema_train_state_latest)
+-
+-            if log_writer is not None:
+-                log_writer.log_model(is_best=False, prefix="latest")
++            save_latest(epoch)
+ 
+         if dist.get_rank() == 0 and epoch > 0 and epoch % save_epoch_step == 0:
+             prefix = "iter_epoch_{}".format(epoch)
